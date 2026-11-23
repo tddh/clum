@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Changed
+- **url 2.5.8 → 2.5.9（安全修复，零代码改动）**：消除 RUSTSEC-2026-0592（`Url::origin()` 嵌套 `blob:` URL 栈溢出，2026-11-20 公告）。依赖链 `url ← reqwest ← opencode-client-sdk ← clum-cli`，仅命中 CLI AI 面板路径，server/bridge 不含该依赖。锁文件 semver 兼容 bump（连带 form_urlencoded 1.2.2 → 1.2.3）。验证：`just check` 通过；`cargo audit` 漏洞 2 → 1（仅剩 libsqlite3-sys RUSTSEC-2026-0459，另行处理）。
+
 ## [0.19.1] - 2026-11-16
 
 ### Changed
