@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- **stdio 模式不再回复 JSON-RPC Notification**：`handler.rs` 的 stdio 循环把无 `id` 的通知（客户端 `initialize` 后必发的 `notifications/initialized`、`notifications/cancelled`）落到未知方法分支，回出 `id:null` 的 `-32601`——协议违规（严格客户端视作未知响应）且使 `cancelled` 静默失效。现无 `id` 直接忽略；带 `id` 的未知方法仍回 `-32601`。冒烟：两条通知零输出、`initialize` 正常响应、`tools/list` 68 个工具、`resources/list` 仍 `-32601`。
+
 ### Changed
 - **url 2.5.8 → 2.5.9（安全修复，零代码改动）**：消除 RUSTSEC-2026-0592（`Url::origin()` 嵌套 `blob:` URL 栈溢出，2026-11-20 公告）。依赖链 `url ← reqwest ← opencode-client-sdk ← clum-cli`，仅命中 CLI AI 面板路径，server/bridge 不含该依赖。锁文件 semver 兼容 bump（连带 form_urlencoded 1.2.2 → 1.2.3）。验证：`just check` 通过；`cargo audit` 漏洞 2 → 1（仅剩 libsqlite3-sys RUSTSEC-2026-0459，另行处理）。
 

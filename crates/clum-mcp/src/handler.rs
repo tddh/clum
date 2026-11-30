@@ -33,6 +33,14 @@ pub async fn run_mcp_stdio_loop(
         let method = request["method"].as_str().unwrap_or("");
         let id = request.get("id").cloned();
 
+        // JSON-RPC 2.0：Notification（无 id 成员）不得回包。客户端 initialize 后必发
+        // notifications/initialized，取消请求时发 notifications/cancelled；此前它们会落到
+        // 下面的 `_` 分支并回一条 -32601（id:null），属协议违规，也让取消语义不存在。
+        if id.is_none() {
+            tracing::trace!(method = method, "ignoring JSON-RPC notification");
+            continue;
+        }
+
         let response = match method {
             "tools/list" => json_rpc_response(id, &tools_def),
             "tools/call" => {
