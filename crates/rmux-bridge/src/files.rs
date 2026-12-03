@@ -566,6 +566,9 @@ mod tests {
         let mut writer = tokio::fs::File::create(&dst).await.unwrap();
 
         let total = copy_with_buf(&mut reader, &mut writer).await.unwrap();
+        // tokio::fs::File::poll_write 只把数据拷进用户态 Buf 就返回 Ok，真正的 write 在
+        // blocking 线程里；不 flush 就同步读文件，读到的是 create 时的空文件（CI 偶发）。
+        writer.flush().await.unwrap();
         drop(writer);
 
         assert_eq!(total, data.len() as u64);
@@ -585,6 +588,7 @@ mod tests {
         let mut writer = tokio::fs::File::create(&dst).await.unwrap();
 
         let total = copy_with_buf(&mut reader, &mut writer).await.unwrap();
+        writer.flush().await.unwrap();
         drop(writer);
 
         assert_eq!(total, COPY_BUF_SIZE as u64);

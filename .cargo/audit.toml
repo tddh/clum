@@ -1,0 +1,23 @@
+# cargo-audit 配置。CI 的 Audit job（rustsec/audit-check）跑的就是 cargo audit，会读本文件。
+# 每条忽略都要带：为什么不受影响 + 什么条件下重评。删掉任何一条前先重跑 cargo audit。
+#
+# ── RUSTSEC-2026-0459 / CVE-2026-119375 ── libsqlite3-sys 经 bundled SQLite 的本地信息泄露
+# 进程打开「数据库文件 + 页大小不一致的同名 -wal」时，普通查询可能返回进程内存陈旧字节。
+# clum 的三处库（中央审计、API key / 策略、bridge 审计）都只由 clum-mcp / rmux-bridge
+# 进程本身写入；攻击者要投放这对文件，需要先有 server 或目标主机上的文件写权限。
+# 向量 AV:L / PR:N / UI:P，在 clum 的部署模型下可达性极低。
+# 2026-12-03 决定不为此升级 rusqlite（0.31 → 0.41 跨 10 个 minor，bundled SQLite
+# 3.45 → 3.54，需全量重部署 bridge 并实测审计链）。
+# 重评条件：0.19.3 发版之前；或出现 clum 打开非本进程写入的库文件的场景。
+#
+# ── RUSTSEC-2026-0620 ── curve25519-dalek 4.1.3 的 AVX-512 后端标量乘算术错误
+# 该后端在 curve25519-dalek 4.1.3 里是 `#[cfg(all(backend = "simd", nightly))]`
+# （src/backend/mod.rs:49,56），而 `nightly` cfg 只在 rustc channel == Nightly 时由
+# build.rs:38-43 设置。clum 的工具链钉 stable 1.99.1（rust-toolchain.toml + CI），
+# stable 构建只有 Avx2 / Serial 两个后端，AVX-512 代码路径不编译。
+# ⚠ 前提是「stable 构建」：用 nightly 编 bridge 并部署到支持 AVX-512IFMA/VL 的机器，
+# 本条忽略即失效。
+# 重评条件：工具链换成 nightly；或 x25519-dalek 升到依赖 curve25519-dalek ≥5.1.0 的版本
+# （x25519-dalek 3.0.0 起）；或工具链升级后重新核对上述 cfg 是否仍要求 nightly。
+[advisories]
+ignore = ["RUSTSEC-2026-0459", "RUSTSEC-2026-0620"]

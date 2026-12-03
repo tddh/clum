@@ -2,11 +2,25 @@
 
 ## [Unreleased]
 
+## [0.19.2] - 2026-12-03
+
 ### Fixed
-- **stdio 模式不再回复 JSON-RPC Notification**：`handler.rs` 的 stdio 循环把无 `id` 的通知（客户端 `initialize` 后必发的 `notifications/initialized`、`notifications/cancelled`）落到未知方法分支，回出 `id:null` 的 `-32601`——协议违规（严格客户端视作未知响应）且使 `cancelled` 静默失效。现无 `id` 直接忽略；带 `id` 的未知方法仍回 `-32601`。冒烟：两条通知零输出、`initialize` 正常响应、`tools/list` 68 个工具、`resources/list` 仍 `-32601`。
+- **stdio 模式不再回复 JSON-RPC Notification**：`handler.rs` 的 stdio 循环把无 `id` 的通知（客户端 `initialize` 后必发的 `notifications/initialized`、`notifications/cancelled`）落到未知方法分支，回出 `id:null` 的 `-32601`——协议违规（严格客户端视作未知响应）且使 `cancelled` 静默失效。现无 `id` 直接忽略；带 `id` 的未知方法仍回 `-32601`。
+- **rmux-bridge 两个 `copy_with_buf` 测试的 CI 偶发失败**：`tokio::fs::File::poll_write` 只把数据拷进用户态 Buf 就返回 `Ok`，真正的 write 在 blocking 线程里；测试在 `drop(writer)` 后同步 `std::fs::read`，CI 高负载下读到 `create` 时的空文件（0e26a4b 的 push 运行 Test job 失败）。测试侧 `drop` 前补 `flush().await`（`poll_flush` 在 Busy 态等待写完成）；`copy_with_buf` 产品代码不变。
 
 ### Changed
-- **url 2.5.8 → 2.5.9（安全修复，零代码改动）**：消除 RUSTSEC-2026-0592（`Url::origin()` 嵌套 `blob:` URL 栈溢出，2026-11-20 公告）。依赖链 `url ← reqwest ← opencode-client-sdk ← clum-cli`，仅命中 CLI AI 面板路径，server/bridge 不含该依赖。锁文件 semver 兼容 bump（连带 form_urlencoded 1.2.2 → 1.2.3）。验证：`just check` 通过；`cargo audit` 漏洞 2 → 1（仅剩 libsqlite3-sys RUSTSEC-2026-0459，另行处理）。
+- **url 2.5.8 → 2.5.9（安全修复，零代码改动）**：消除 RUSTSEC-2026-0592（`Url::origin()` 嵌套 `blob:` URL 栈溢出，2026-11-20 公告）。依赖链 `url ← reqwest ← opencode-client-sdk ← clum-cli`，仅命中 CLI AI 面板路径，server/bridge 不含该依赖。锁文件 semver 兼容 bump（连带 form_urlencoded 1.2.2 → 1.2.3）。
+- **CI Actions 全部钉到完整 commit SHA**（`ci.yml` / `release.yml`）：checkout、rust-toolchain、rust-cache、audit-check、upload/download-artifact、action-gh-release。`dtolnay/rust-toolchain` 钉 `v1` 的 commit 后需显式 `toolchain: 1.99.1`。
+- **新增 Dependabot**（`.github/dependabot.yml`）：cargo 与 github-actions，weekly，各限 5 个 PR，minor/patch 分组。
+- **Release 产物附 `SHA256SUMS`**：`release.yml` 在建 Release 前对两个平台包生成校验和并一同上传。
+- **新增 `.cargo/audit.toml`**，忽略两条公告（理由与重评条件写在文件内，CI `ignore` 同步）：
+  - RUSTSEC-2026-0459（libsqlite3-sys 经 bundled SQLite 的本地信息泄露）：需攻击者可写 db + `-wal`，clum 的库仅本进程可写；不为此跨 10 个 minor 升 rusqlite。0.19.3 发版前重评。
+  - RUSTSEC-2026-0620（curve25519-dalek 4.1.3 AVX-512 后端）：该后端 `#[cfg(all(backend = "simd", nightly))]`，`nightly` cfg 仅 nightly channel 设置；clum 钉 stable 1.99.1，代码路径不编译。前提是 stable 构建。`cargo audit` 漏洞 2 → 0。
+
+### Added
+- **clum-mcp stdio 协议契约集成测试**（`tests/handler_stdio.rs`，4 例）：真实二进制走管道，锁住「Notification 零输出、未知方法 `-32601`、非法 JSON `-32700` 后循环存活、`tools/list` 恰好 68」。`handler.rs` 此前零测试。
+
+验证：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test -p clum-mcp --test handler_stdio`（4 通过）、`cargo test -p rmux-bridge copy_with_buf`（3 通过）、`cargo audit`（0 漏洞）全部通过。
 
 ## [0.19.1] - 2026-11-16
 

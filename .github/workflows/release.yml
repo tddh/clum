@@ -5,6 +5,7 @@ on:
     tags: ['v*']
   workflow_dispatch:
 
+# Actions 钉到完整 commit SHA。升级时改 SHA 并同步更新 # 注释里的版本号。
 env:
   CARGO_TERM_COLOR: always
 
@@ -15,9 +16,11 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.99.1
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo build --locked --release -p clum-mcp -p clum-cli
       - name: Package
         run: |
@@ -29,7 +32,7 @@ jobs:
           cp SKILL.md pkg/.opencode/skills/clum-mcp/
           cp README.md pkg/
           tar czf clum-macos-arm64.tar.gz -C pkg .
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: macos-arm64
           path: clum-macos-arm64.tar.gz
@@ -40,11 +43,12 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
+          toolchain: 1.99.1
           targets: x86_64-unknown-linux-musl
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: sudo apt-get update && sudo apt-get install -y musl-tools
       - run: cargo build --locked --target x86_64-unknown-linux-musl --release -p clum-mcp -p clum-cli -p rmux-bridge
       - name: Package
@@ -62,7 +66,7 @@ jobs:
           cp SKILL.md pkg/.opencode/skills/clum-mcp/
           cp README.md pkg/
           tar czf clum-linux-x86_64.tar.gz -C pkg .
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: linux-x86_64
           path: clum-linux-x86_64.tar.gz
@@ -74,13 +78,16 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: '*'
           merge-multiple: true
-      - uses: softprops/action-gh-release@v2
+      - name: Checksums
+        run: sha256sum clum-macos-arm64.tar.gz clum-linux-x86_64.tar.gz > SHA256SUMS
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: |
             clum-macos-arm64.tar.gz
             clum-linux-x86_64.tar.gz
+            SHA256SUMS
           generate_release_notes: true
