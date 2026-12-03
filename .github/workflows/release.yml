@@ -32,7 +32,7 @@ jobs:
           cp SKILL.md pkg/.opencode/skills/clum-mcp/
           cp README.md pkg/
           tar czf clum-macos-arm64.tar.gz -C pkg .
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-arm64
           path: clum-macos-arm64.tar.gz
@@ -66,7 +66,7 @@ jobs:
           cp SKILL.md pkg/.opencode/skills/clum-mcp/
           cp README.md pkg/
           tar czf clum-linux-x86_64.tar.gz -C pkg .
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: linux-x86_64
           path: clum-linux-x86_64.tar.gz
