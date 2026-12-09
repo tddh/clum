@@ -57,9 +57,9 @@ pub async fn handle_quic_stream(
             let proxy = protocol_proxy.read().await;
             let gen_before = proxy.generation();
             let adapter = crate::proxy::QuicStreamAdapter { recv, send };
-            let result =
+            let outcome =
                 crate::proxy::proxy_protocol_aware(adapter, &proxy, audit_db, recording_dir).await;
-            if let Err(ref e) = result {
+            if let Err(ref e) = outcome {
                 let msg = format!("{e:#}").to_lowercase();
                 if msg.contains("timed out") || msg.contains("timeout") {
                     drop(proxy);
@@ -71,7 +71,21 @@ pub async fn handle_quic_stream(
                     }
                 }
             }
-            result
+            // 请求以 ok=false 结束且探活失败：到 daemon 的连接已失效，重建它。
+            // 其他请求可能已经重建过，按 generation 判断。
+            if matches!(outcome, Ok(ref o) if o.connection_lost) {
+                let mut guard = protocol_proxy.write().await;
+                if guard.generation() == gen_before {
+                    match guard.reconnect().await {
+                        Ok(()) => tracing::warn!(
+                            generation = guard.generation(),
+                            "rmux connection lost, reconnected"
+                        ),
+                        Err(e2) => tracing::error!("rmux reconnect failed: {e2}"),
+                    }
+                }
+            }
+            outcome.map(|_| ())
         }
         0x02 => handle_upload_quic(send, recv).await,
         0x03 => handle_download_quic(send, recv).await,

@@ -24,7 +24,7 @@ pub async fn proxy_protocol_aware<S>(
     protocol_proxy: &ProtocolProxy,
     audit_db: Arc<BridgeAuditDb>,
     recording_dir: std::path::PathBuf,
-) -> Result<()>
+) -> Result<ProxyOutcome>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -33,6 +33,7 @@ where
 
     let mut len_buf = [0u8; 4];
     let mut handled = false;
+    let mut connection_lost = false;
 
     loop {
         if let Err(e) = reader.read_exact(&mut len_buf).await {
@@ -633,6 +634,25 @@ where
             ok = ok,
             "request completed"
         );
+        if !ok {
+            tracing::warn!(
+                type = req_type,
+                session = session_name,
+                pane = pane_id,
+                duration_ms = elapsed.as_millis() as u64,
+                error = %response["error"],
+                "request failed"
+            );
+            // 业务失败（ok=false）不会作为 Err 向上传递，连接失效后 SDK 立即报错、
+            // handler 把它包成 ok=false 的响应。这里探活确认连接是否真的坏了；
+            // 只确认一次，重建由持有写锁的调用方完成。
+            if !connection_lost {
+                let probe = tokio::time::timeout(PROBE_TIMEOUT, protocol_proxy.probe()).await;
+                if !matches!(probe, Ok(Ok(()))) {
+                    connection_lost = true;
+                }
+            }
+        }
         tracing::debug!(
             type = req_type,
             response = %response,
@@ -643,8 +663,18 @@ where
         handled = true;
     }
 
-    Ok(())
+    Ok(ProxyOutcome { connection_lost })
 }
+
+/// `proxy_protocol_aware` 的结果：请求循环是否正常结束，
+/// 以及处理过程中是否探活确认到 daemon 的连接已失效。
+#[derive(Debug)]
+pub struct ProxyOutcome {
+    pub connection_lost: bool,
+}
+
+/// 探活请求的等待上限；超时按连接失效处理。
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 async fn send_response(
     writer: &Arc<tokio::sync::Mutex<impl AsyncWriteExt + Unpin>>,

@@ -76,6 +76,18 @@ impl ProtocolProxy {
         Ok(())
     }
 
+    /// 探活：到 daemon 的连接还能否完成一次请求。
+    ///
+    /// 对一个不存在的会话调 `has_session`。daemon 正常时返回 `Ok(false)`；
+    /// 只有连接本身坏了才会返回 Err（传输错误、协议错误或超时）。
+    pub async fn probe(&self) -> Result<()> {
+        let name = rmux_sdk::SessionName::new("clum-bridge-probe-does-not-exist")?;
+        match self.rmux.has_session(name).await {
+            Ok(_) => Ok(()),
+            Err(e) => Err(anyhow::anyhow!("rmux probe failed: {e}")),
+        }
+    }
+
     fn parse_pane_id(raw: &str) -> Option<PaneId> {
         raw.strip_prefix('%')
             .and_then(|n| n.parse::<u32>().ok())

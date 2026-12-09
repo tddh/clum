@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -186,13 +187,51 @@ async fn relay_one(
             }
         }
     };
-    tokio::join!(t2q, q2t);
+    // 任一方向结束就整条关闭。原先的 join! 要等两个方向都结束，
+    // 远端先关而本地客户端保持空闲连接时，这条 TCP 连接永不释放。
+    finish_when_either_ends(t2q, q2t).await;
     tracing::debug!("forward connection from {peer} closed");
+}
+
+/// 两个搬运方向，任一方向结束就返回；未完成的那个方向被丢弃，
+/// 它持有的 TCP、QUIC 流随之释放，两端都会收到关闭。
+async fn finish_when_either_ends<F1, F2>(first: F1, second: F2)
+where
+    F1: Future<Output = ()>,
+    F2: Future<Output = ()>,
+{
+    tokio::select! {
+        _ = first => {},
+        _ = second => {},
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 一个方向先结束时，另一个仍在等待的方向必须被一并结束。
+    #[tokio::test]
+    async fn either_direction_ending_closes_the_other() {
+        let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = finished.clone();
+        let never_ends = async move {
+            std::future::pending::<()>().await;
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        };
+        let ends_now = async {};
+
+        let done = tokio::time::timeout(
+            Duration::from_secs(5),
+            finish_when_either_ends(ends_now, never_ends),
+        )
+        .await;
+        assert!(
+            done.is_ok(),
+            "still waiting on the direction that never ends"
+        );
+        assert!(!finished.load(std::sync::atomic::Ordering::SeqCst));
+    }
 
     #[test]
     fn test_parse_duration() {
