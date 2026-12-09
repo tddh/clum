@@ -3,7 +3,8 @@
 ## [Unreleased]
 
 ### Changed
-- **rmcp 3.10.0 → 3.12.1、parking_lot 0.12.5 → 0.13.0**：本地直接升版替代 Dependabot PR #8/#10 的整组更新（rmux-sdk 0.11、axum-server 0.9 仍挂账单独适配）。全量 check/clippy/fmt/test 607 通过、cargo audit 无漏洞。
+- **rmcp 3.10.0 → 3.12.1、parking_lot 0.12.5 → 0.13.0**：本地直接升版替代 Dependabot PR #8/#10 的整组更新（rmux-sdk 0.11 仍挂账单独适配）。全量 check/clippy/fmt/test 607 通过、cargo audit 无漏洞。
+- **axum-server 0.7.3 → 0.9.2**（替代 Dependabot PR #9）：features 改 `tls-rustls-ring` 显式选 ring provider；0.9 的 `from_tcp` 改返 `io::Result<Server>`，测试调用点补 `.unwrap()`（唯一代码适配）。`bind_rustls`/`RustlsConfig::from_pem_file` 签名不变。musl 交叉编译、全量 607 测试通过。行为变化：0.9 起 tls-rustls 恢复 TLS 1.2。
 
 ## [0.19.3] - 2026-12-09
 

@@ -983,6 +983,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             let _ = axum_server::from_tcp(listener)
+                .unwrap()
                 .serve(app.into_make_service_with_connect_info::<std::net::SocketAddr>())
                 .await;
         });
