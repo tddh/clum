@@ -84,7 +84,7 @@ jobs:
           merge-multiple: true
       - name: Checksums
         run: sha256sum clum-macos-arm64.tar.gz clum-linux-x86_64.tar.gz > SHA256SUMS
-      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           files: |
             clum-macos-arm64.tar.gz
