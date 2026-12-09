@@ -64,22 +64,26 @@ impl BridgeRegistry {
     }
 
     pub async fn register(&self, conn: BridgeConn) -> Result<(), String> {
+        let hostname = conn.hostname.clone();
+        let version = conn.version.clone();
         let mut map = self.connections.write().await;
-        if map.contains_key(&conn.hostname) {
-            return Err(format!("hostname '{}' already registered", conn.hostname));
+        // 重注册（bridge 重启）替换旧连接：旧连接已死，留着只会让中继打到死连接上。
+        if let Some(old) = map.insert(hostname.clone(), Arc::new(conn)) {
+            old.conn.close(quinn::VarInt::from_u32(0), b"replaced");
+            tracing::info!(hostname = %old.hostname, "bridge re-registered, old connection closed");
         }
-        tracing::info!(
-            hostname = %conn.hostname,
-            version = %conn.version,
-            "bridge registered"
-        );
-        map.insert(conn.hostname.clone(), Arc::new(conn));
+        tracing::info!(%hostname, %version, "bridge registered");
         Ok(())
     }
 
-    pub async fn unregister(&self, hostname: &str) {
+    /// 只摘除指定连接：旧连接的清理任务晚于重注册到达时，不得误删新连接。
+    pub async fn unregister(&self, hostname: &str, conn: &quinn::Connection) {
         let mut map = self.connections.write().await;
-        if map.remove(hostname).is_some() {
+        if map
+            .get(hostname)
+            .is_some_and(|c| c.conn.stable_id() == conn.stable_id())
+        {
+            map.remove(hostname);
             tracing::info!(hostname = %hostname, "bridge unregistered");
         }
     }
@@ -118,6 +122,53 @@ impl BridgeRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::FutureExt;
+
+    /// 回环 QUIC 连接对：server 侧连接用于注册表身份比较。
+    async fn conn_pair() -> (quinn::Connection, quinn::Connection) {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into());
+        let server_config =
+            quinn::ServerConfig::with_single_cert(vec![cert.cert.der().clone()], key).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.cert.der().clone()).unwrap();
+        let server = quinn::Endpoint::server(
+            server_config,
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        client.set_default_client_config(
+            quinn::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap(),
+        );
+        let outgoing = client.connect(addr, "localhost").unwrap();
+        let incoming = server.accept().await.unwrap();
+        let server_conn = incoming.await.unwrap();
+        let client_conn = outgoing.await.unwrap();
+        (server_conn, client_conn)
+    }
+
+    async fn dummy_connection() -> quinn::Connection {
+        conn_pair().await.0
+    }
+
+    fn bridge_conn(conn: quinn::Connection, hostname: &str) -> BridgeConn {
+        let (send, _recv) = conn.open_bi().now_or_never().unwrap().unwrap();
+        BridgeConn {
+            conn,
+            hostname: hostname.to_string(),
+            tags: Vec::new(),
+            labels: HashMap::new(),
+            capabilities: Vec::new(),
+            version: "test".into(),
+            machine_id: String::new(),
+            os_info: String::new(),
+            registered_at: Instant::now(),
+            last_heartbeat: RwLock::new(Instant::now()),
+            control_send: tokio::sync::Mutex::new(send),
+        }
+    }
 
     #[tokio::test]
     async fn empty_registry_lists_nothing() {
@@ -129,8 +180,38 @@ mod tests {
     #[tokio::test]
     async fn unregister_missing_host_is_noop() {
         let reg = BridgeRegistry::new();
-        reg.unregister("missing").await;
+        reg.unregister("missing", &dummy_connection().await).await;
         assert!(reg.list().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reregister_replaces_and_closes_old_connection() {
+        let reg = BridgeRegistry::new();
+        let (old_server, old_client) = conn_pair().await;
+        reg.register(bridge_conn(old_server, "h")).await.unwrap();
+        let (new_server, _new_client) = conn_pair().await;
+        reg.register(bridge_conn(new_server, "h")).await.unwrap();
+        // 旧连接被替换关闭，客户端侧能感知
+        old_client.closed().await;
+        let cur = reg.get("h").await.unwrap();
+        assert!(cur.conn.close_reason().is_none());
+    }
+
+    #[tokio::test]
+    async fn unregister_stale_connection_keeps_current() {
+        let reg = BridgeRegistry::new();
+        let (old_server, _old_client) = conn_pair().await;
+        let old_id = bridge_conn(old_server, "h");
+        let old_conn = old_id.conn.clone();
+        reg.register(old_id).await.unwrap();
+        let (new_server, _new_client) = conn_pair().await;
+        reg.register(bridge_conn(new_server, "h")).await.unwrap();
+        // 旧连接的清理任务晚到：不得摘除新连接
+        reg.unregister("h", &old_conn).await;
+        assert!(reg.get("h").await.is_some());
+        reg.unregister("h", &reg.get("h").await.unwrap().conn.clone())
+            .await;
+        assert!(reg.get("h").await.is_none());
     }
 
     #[tokio::test]

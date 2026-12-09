@@ -388,7 +388,7 @@ async fn handle_bridge_registration(
         }
     }
 
-    registry.unregister(&hostname).await;
+    registry.unregister(&hostname, &conn).await;
     tracing::info!(%hostname, reason = ?conn.close_reason(), "bridge disconnected");
     Ok(())
 }
@@ -640,8 +640,10 @@ async fn handle_agent_connection(
         }
     }
 
-    let bridge_conn: quinn::Connection = if let Some(b) = registry.get(&host).await {
-        b.conn.clone()
+    // enrolled：只确认主机在册，具体连接每条流现取（bridge 重启后注册连接会换）；
+    // direct：建立专属连接，整个 relay 会话复用。
+    let direct_conn: Option<quinn::Connection> = if registry.get(&host).await.is_some() {
+        None
     } else if let Some(h) = router.get(&host) {
         let addr = h
             .bridge_addr
@@ -655,7 +657,7 @@ async fn handle_agent_connection(
             crate::transport::connect_to_bridge_quic(addr, token, ca_cert_path.as_deref())
                 .await
                 .with_context(|| format!("direct connect to {}:{} failed", host, addr))?;
-        direct_conn
+        Some(direct_conn)
     } else {
         write_frame(&mut send, &serde_json::json!({"type": "agent_ack", "ok": false, "error": format!("host '{host}' not found")})).await?;
         anyhow::bail!("agent requested unknown host '{host}' from {remote_addr}");
@@ -691,20 +693,40 @@ async fn handle_agent_connection(
         })
         .await;
 
-    // Relay loop: for each stream CLI opens, open corresponding stream to Bridge and relay
+    // Relay loop: for each stream CLI opens, open corresponding stream to Bridge and relay.
+    // enrolled 模式每条流现取注册连接：bridge 重启后旧连接作废，
+    // 绑定快照会让 CLI 隧道永远打在死连接上（表现为 forward 连着但访问不了）。
     loop {
-        match conn.accept_bi().await {
-            Ok((cli_send, cli_recv)) => {
-                let bc = bridge_conn.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = relay_stream(cli_send, cli_recv, &bc).await {
-                        tracing::debug!("relay stream ended: {e}");
-                    }
-                });
+        let bc = match &direct_conn {
+            Some(c) => c.clone(),
+            None => match registry.get(&host).await {
+                Some(b) if b.conn.close_reason().is_none() => b.conn.clone(),
+                // bridge 暂时离线：关掉这条 CLI 连接，让 CLI 走重连，而不是挂在死连接上。
+                _ => {
+                    conn.close(quinn::VarInt::from_u32(0), b"bridge offline");
+                    break;
+                }
+            },
+        };
+        tokio::select! {
+            accepted = conn.accept_bi() => match accepted {
+                Ok((cli_send, cli_recv)) => {
+                    tokio::spawn(async move {
+                        if let Err(e) = relay_stream(cli_send, cli_recv, &bc).await {
+                            tracing::debug!("relay stream ended: {e}");
+                        }
+                    });
+                }
+                Err(quinn::ConnectionError::ApplicationClosed { .. }) => break,
+                Err(quinn::ConnectionError::LocallyClosed) => break,
+                Err(_) => break,
+            },
+            // 在途流也要感知 bridge 连接死亡：关掉 CLI 连接触发其重连。
+            _ = bc.closed(), if direct_conn.is_none() => {
+                tracing::info!(%host, "bridge connection lost, closing agent relay");
+                conn.close(quinn::VarInt::from_u32(0), b"bridge connection lost");
+                break;
             }
-            Err(quinn::ConnectionError::ApplicationClosed { .. }) => break,
-            Err(quinn::ConnectionError::LocallyClosed) => break,
-            Err(_) => break,
         }
     }
 
@@ -760,7 +782,27 @@ async fn relay_stream(
         let _ = cli_send.finish();
     };
 
-    tokio::join!(c2b, b2c);
+    // 一个方向结束（如 push/pull 请求写完后的半关）不能立刻拆流：
+    // 另一方向可能还有响应要送。等它自然结束；仅当 bridge 连接已死
+    // （重启/断网，读方向永远不会结束）时强制收尾，避免流泄漏。
+    let dead = bridge_conn.closed();
+    tokio::pin!(dead);
+    tokio::pin!(c2b);
+    tokio::pin!(b2c);
+    tokio::select! {
+        _ = &mut c2b => {
+            tokio::select! {
+                _ = &mut b2c => {},
+                _ = &mut dead => {},
+            }
+        }
+        _ = &mut b2c => {
+            tokio::select! {
+                _ = &mut c2b => {},
+                _ = &mut dead => {},
+            }
+        }
+    }
     Ok(())
 }
 

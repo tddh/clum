@@ -643,15 +643,10 @@ where
                 error = %response["error"],
                 "request failed"
             );
-            // 业务失败（ok=false）不会作为 Err 向上传递，连接失效后 SDK 立即报错、
-            // handler 把它包成 ok=false 的响应。这里探活确认连接是否真的坏了；
-            // 只确认一次，重建由持有写锁的调用方完成。
-            if !connection_lost {
-                let probe = tokio::time::timeout(PROBE_TIMEOUT, protocol_proxy.probe()).await;
-                if !matches!(probe, Ok(Ok(()))) {
-                    connection_lost = true;
-                }
-            }
+            // 业务失败（ok=false）不会作为 Err 向上传递：连接失效后 SDK 立即报错，
+            // handler 把它包成 ok=false 的响应。这里只标记"疑似失效"，探活与重建
+            // 都在后台做，失败请求本身不额外等待。
+            connection_lost = true;
         }
         tracing::debug!(
             type = req_type,
@@ -667,14 +662,11 @@ where
 }
 
 /// `proxy_protocol_aware` 的结果：请求循环是否正常结束，
-/// 以及处理过程中是否探活确认到 daemon 的连接已失效。
+/// 以及处理过程中是否出现过失败请求（疑似连接失效，交由后台探活确认）。
 #[derive(Debug)]
 pub struct ProxyOutcome {
     pub connection_lost: bool,
 }
-
-/// 探活请求的等待上限；超时按连接失效处理。
-const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 async fn send_response(
     writer: &Arc<tokio::sync::Mutex<impl AsyncWriteExt + Unpin>>,

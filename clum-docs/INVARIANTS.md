@@ -156,9 +156,23 @@
 
 **重审时机**：`command_policy` 默认值变更、新增 resource_type/selector 维度、或破坏性命令规则出现误判/绕过时。
 
+## 16. 中继不得快照绑定对端连接（重启自愈）
+
+1. **按流现取**：server 的 CLI relay（term/forward/push/pull/list）每条流从 BridgeRegistry 现取当前注册连接；禁止在 `agent_connect` 时克隆连接快照供整个会话复用——bridge 重启后快照即死连接，CLI 侧 `conn.closed()` 只监听 CLI→server 段，永远不触发重连（表现为 forward「连着但访问不了」）。
+2. **死亡通知**：relay 循环 `select!` 监听所取 bridge 连接的 `closed()`；连接死亡即 close CLI 连接，把重连交还给 CLI 既有退避路径。direct 模式专属连接除外（其生命周期本就与会话绑定）。
+3. **注册表替换语义**：同名 bridge 重注册 = 替换并 close 旧连接；`unregister` 必须带连接身份（`stable_id`）条件摘除，旧连接的清理任务晚到不得误删新连接。
+4. **bridge 侧锁纪律**：到 rmux-daemon 的连接以 `Arc<RwLock<Arc<ProtocolProxy>>>` 持有；读锁只取句柄立即释放，请求执行期间不持锁；重建在后台探活确认后换指针，写锁只做一次赋值，不被在途请求阻塞。
+5. **半关不拆流**：relay 单方向结束（push/pull 请求写完后的 `finish()`）不得立即拆整条流；等另一方向自然结束，仅在对端连接已死时强制收尾。
+
+**理由**：2026-12-09 事故——bridge 13:48 重启后注册正常、MCP 正常，但所有早于重启建立的 CLI forward 永久假活，只能人工重启 forward。根因即快照绑定 + 无死亡通知。
+
+**重审时机**：引入连接池/多路复用中继、或 registry 改为落库多实例时。
+
 ## 不再重复踩的坑（本清单的来历）
 
 - [2026-09-12] `search_recordings` 缺组隔离 → 跨组越权（组过滤必须覆盖可选 host 参数的缺省场景）→ 第 6 条。
 - [2026-09-24] `get_recording` 组校验基于**未规范化**路径首分量、读取基于 canonicalize 后路径 → 受限 key 用 `<rec>/<本组host>/../<他组host>/...` 跨组读录制（校验与读取必须用**同一**规范化路径；先 canonicalize 再鉴权）→ 第 6 条。
 - [2026-09-12] 把 schema 模糊文案（"depends on the rmux daemon"）当事实，误判 shell_command 会静默杀进程 → 未查 rmux-sdk 实现（`kill_existing=false`）→ 凡"声明 vs 行为"存疑，先读实现（第 3 条）。
 - [2026-08] `SESSION_EXISTS` 契约漂移：schema 说"已存在报错"，实现是 CreateOrReuse 幂等 → 第 4 条 + 文案修正。
+- [2026-12-09] bridge 重启后 CLI forward 假活（连着但访问不了）→ server relay 快照绑定注册连接且无死亡通知 → 第 16 条。
+- [2026-12-09] bridge 到 daemon 的连接重建持写锁等在途请求 → 全主机卡死 → 读锁只取句柄、重建换指针（第 16.4 条）。

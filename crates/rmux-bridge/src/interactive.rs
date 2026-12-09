@@ -210,7 +210,7 @@ pub async fn handle_interactive_control(
     conn: quinn::Connection,
     mut send: SendStream,
     mut recv: RecvStream,
-    proxy: Arc<tokio::sync::RwLock<ProtocolProxy>>,
+    proxy: Arc<tokio::sync::RwLock<Arc<ProtocolProxy>>>,
     session_state: Arc<Mutex<std::collections::HashMap<String, InteractiveSession>>>,
     audit_db: Arc<BridgeAuditDb>,
     idle_timeout_secs: u64,
@@ -227,7 +227,7 @@ pub async fn handle_interactive_control(
     let (client_id, session_name, pane_id, cols, rows, _term, mode) =
         parse_attach_payload(&payload)?;
 
-    let rp = proxy.read().await;
+    let rp = proxy.read().await.clone();
     let _session = match rp.get_session(&session_name).await {
         Ok(s) => s,
         Err(_) => {
@@ -426,7 +426,7 @@ pub async fn handle_interactive_control(
                     }
                 };
                 if let (Some(m), Some(idx)) = (mode_opt, window_index) {
-                    let rp = proxy.read().await;
+                    let rp = proxy.read().await.clone();
                     if let Err(e) = rp
                         .resize_window_sized(
                             &session_name,
@@ -497,7 +497,7 @@ pub async fn handle_interactive_data(
     conn: quinn::Connection,
     mut send: SendStream,
     mut recv: RecvStream,
-    proxy: Arc<tokio::sync::RwLock<ProtocolProxy>>,
+    proxy: Arc<tokio::sync::RwLock<Arc<ProtocolProxy>>>,
     session_state: Arc<Mutex<std::collections::HashMap<String, InteractiveSession>>>,
     session_counts: Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
     client_id: String,
@@ -1158,7 +1158,7 @@ async fn run_raw_pane_bridge(
     conn: quinn::Connection,
     mut send: SendStream,
     mut recv: RecvStream,
-    proxy: Arc<tokio::sync::RwLock<ProtocolProxy>>,
+    proxy: Arc<tokio::sync::RwLock<Arc<ProtocolProxy>>>,
     session_state: Arc<Mutex<std::collections::HashMap<String, InteractiveSession>>>,
     counter: SessionCounter,
     client_id: String,
@@ -1204,7 +1204,7 @@ async fn run_raw_pane_bridge(
     let attach_time = std::time::Instant::now();
 
     let pane = {
-        let rp = proxy.read().await;
+        let rp = proxy.read().await.clone();
         rp.get_pane(&session_name, &pane_id)
             .await
             .context("raw mode: pane lookup failed")?

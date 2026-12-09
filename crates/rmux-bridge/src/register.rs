@@ -161,7 +161,7 @@ async fn connect_and_register(config: &RegisterConfig) -> anyhow::Result<()> {
     }
     tracing::info!(hostname = %hostname, "registered, starting heartbeat + stream handler");
 
-    let protocol_proxy = Arc::new(tokio::sync::RwLock::new(
+    let protocol_proxy = Arc::new(tokio::sync::RwLock::new(Arc::new(
         match ProtocolProxy::connect(&config.rmux_socket).await {
             Ok(p) => p,
             Err(e) => {
@@ -169,7 +169,7 @@ async fn connect_and_register(config: &RegisterConfig) -> anyhow::Result<()> {
                 return Err(e);
             }
         },
-    ));
+    )));
 
     let sessions = SessionTracker::new();
 

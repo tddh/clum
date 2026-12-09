@@ -147,7 +147,7 @@ async fn main() -> anyhow::Result<()> {
                         return;
                     }
 
-                    let protocol_proxy = Arc::new(tokio::sync::RwLock::new(
+                    let protocol_proxy = Arc::new(tokio::sync::RwLock::new(Arc::new(
                         match ProtocolProxy::connect(&rmux_socket).await {
                             Ok(p) => p,
                             Err(e) => {
@@ -155,7 +155,7 @@ async fn main() -> anyhow::Result<()> {
                                 return;
                             }
                         },
-                    ));
+                    )));
 
                     let sessions = SessionTracker::new();
 

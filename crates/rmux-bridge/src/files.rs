@@ -25,6 +25,48 @@ fn sanitize_path(raw: &str) -> anyhow::Result<String> {
     Ok(raw.to_string())
 }
 
+/// 疑似连接失效后在后台探活并重建，请求路径不等待。
+///
+/// 探活与新连接都在锁外完成；写锁只用于替换句柄指针，因此瞬间完成，
+/// 不会因为任何在途请求而排队。同一 generation 只重建一次：若已有
+/// 其它请求换过句柄，这里直接放弃。
+fn spawn_reconnect(
+    slot: Arc<tokio::sync::RwLock<Arc<crate::protocol::ProtocolProxy>>>,
+    failed: Arc<crate::protocol::ProtocolProxy>,
+    gen_before: u64,
+) {
+    tokio::spawn(async move {
+        if slot.read().await.generation() != gen_before {
+            return;
+        }
+        // 业务失败（会话不存在等）也会走到这里，探活确认连接真的坏了才重建。
+        if tokio::time::timeout(PROBE_TIMEOUT, failed.probe())
+            .await
+            .is_ok_and(|r| r.is_ok())
+        {
+            return;
+        }
+        let fresh = match failed.reconnect_fresh(gen_before + 1).await {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::error!("rmux reconnect failed: {e}");
+                return;
+            }
+        };
+        let mut guard = slot.write().await;
+        if guard.generation() == gen_before {
+            *guard = Arc::new(fresh);
+            tracing::warn!(
+                generation = gen_before + 1,
+                "rmux connection lost, reconnected"
+            );
+        }
+    });
+}
+
+/// 探活的等待上限；超时按连接失效处理。
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 // ─── QUIC stream handlers ───
 
 /// QUIC stream dispatcher: read stream type byte, route to handler.
@@ -35,7 +77,9 @@ pub async fn handle_quic_stream(
     conn: quinn::Connection,
     send: quinn::SendStream,
     mut recv: quinn::RecvStream,
-    protocol_proxy: std::sync::Arc<tokio::sync::RwLock<crate::protocol::ProtocolProxy>>,
+    protocol_proxy: std::sync::Arc<
+        tokio::sync::RwLock<std::sync::Arc<crate::protocol::ProtocolProxy>>,
+    >,
     session_state: std::sync::Arc<
         tokio::sync::Mutex<std::collections::HashMap<String, InteractiveSession>>,
     >,
@@ -54,36 +98,22 @@ pub async fn handle_quic_stream(
     recv.read_exact(&mut type_buf).await?;
     match type_buf[0] {
         0x01 => {
-            let proxy = protocol_proxy.read().await;
+            // 读锁只用来取句柄，取到立即释放：请求执行期间不持锁，
+            // 重建因此不必等待任何在途请求。
+            let proxy = protocol_proxy.read().await.clone();
             let gen_before = proxy.generation();
             let adapter = crate::proxy::QuicStreamAdapter { recv, send };
             let outcome =
                 crate::proxy::proxy_protocol_aware(adapter, &proxy, audit_db, recording_dir).await;
-            if let Err(ref e) = outcome {
-                let msg = format!("{e:#}").to_lowercase();
-                if msg.contains("timed out") || msg.contains("timeout") {
-                    drop(proxy);
-                    let mut guard = protocol_proxy.write().await;
-                    if guard.generation() == gen_before {
-                        if let Err(e2) = guard.reconnect().await {
-                            tracing::error!("rmux reconnect failed: {e2}");
-                        }
-                    }
+            let transport_failed = match &outcome {
+                Err(e) => {
+                    let msg = format!("{e:#}").to_lowercase();
+                    msg.contains("timed out") || msg.contains("timeout")
                 }
-            }
-            // 请求以 ok=false 结束且探活失败：到 daemon 的连接已失效，重建它。
-            // 其他请求可能已经重建过，按 generation 判断。
-            if matches!(outcome, Ok(ref o) if o.connection_lost) {
-                let mut guard = protocol_proxy.write().await;
-                if guard.generation() == gen_before {
-                    match guard.reconnect().await {
-                        Ok(()) => tracing::warn!(
-                            generation = guard.generation(),
-                            "rmux connection lost, reconnected"
-                        ),
-                        Err(e2) => tracing::error!("rmux reconnect failed: {e2}"),
-                    }
-                }
+                Ok(o) => o.connection_lost,
+            };
+            if transport_failed {
+                spawn_reconnect(protocol_proxy.clone(), proxy, gen_before);
             }
             outcome.map(|_| ())
         }

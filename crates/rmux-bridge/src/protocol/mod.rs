@@ -59,21 +59,14 @@ impl ProtocolProxy {
         self.generation
     }
 
-    /// Reconnect both rmux connections after a transport failure.
-    pub async fn reconnect(&mut self) -> Result<()> {
-        self.rmux = rmux_sdk::Rmux::builder()
-            .unix_socket(&self.socket_path)
-            .default_timeout(Duration::from_secs(30))
-            .connect()
-            .await?;
-        self.rmux_long = rmux_sdk::Rmux::builder()
-            .unix_socket(&self.socket_path)
-            .default_timeout(Duration::MAX)
-            .connect()
-            .await?;
-        self.generation += 1;
-        tracing::info!(generation = self.generation, "rmux SDK reconnected");
-        Ok(())
+    /// 建立一条新连接，用于替换已失效的句柄。
+    ///
+    /// 不修改自身：在途请求继续持有旧句柄（快速失败），新请求取到新句柄。
+    pub async fn reconnect_fresh(&self, generation: u64) -> Result<Self> {
+        let mut fresh = Self::connect(&self.socket_path).await?;
+        fresh.generation = generation;
+        tracing::info!(generation, "rmux SDK reconnected");
+        Ok(fresh)
     }
 
     /// 探活：到 daemon 的连接还能否完成一次请求。
