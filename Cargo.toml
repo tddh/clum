@@ -36,4 +36,4 @@ serde_norway = "0.9"
 rmcp = { version = "=3.10.0", features = ["server", "transport-streamable-http-server"] }
 axum = "0.8"
 shell-words = "1.1"
-parking_lot = "0.12"
+parking_lot = "0.13"
