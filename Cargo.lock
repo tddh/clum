@@ -2782,6 +2782,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "rmux-bootstrap"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5946d65301d5154aae8711b5c2f767671b2c296413aecb21216486d23b6ae529"
+dependencies = [
+ "libc",
+ "rmux-ipc",
+ "rmux-os",
+ "rmux-proto",
+ "rustix",
+ "tokio",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "rmux-bridge"
 version = "0.19.3"
 dependencies = [
@@ -2812,9 +2827,9 @@ dependencies = [
 
 [[package]]
 name = "rmux-ipc"
-version = "0.10.0"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "31f63795a405962308478f28ae2551d8e3f73ac8827c6f838f7b8083085ba2a6"
+checksum = "2cecf608377e965f2598d161abfd1ca4fbf30da3269a9093905be164826c5cc7"
 dependencies = [
  "getrandom 0.3.4",
  "libc",
@@ -2828,9 +2843,9 @@ dependencies = [
 
 [[package]]
 name = "rmux-os"
-version = "0.10.0"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d7017db3e6cfb59857df098ece53d22e31bdf8cd10c63dadb50ae1a140e1ce2"
+checksum = "b94aa415d6bdaec3f28d1dd1f95e164195b2548534b4f4dd1df72b436cfcf9d5"
 dependencies = [
  "libc",
  "rmux-types",
@@ -2840,28 +2855,31 @@ dependencies = [
 
 [[package]]
 name = "rmux-proto"
-version = "0.10.0"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf07fafa60cc2b10f6630d400acb85b472dc1d981866c5396d21cc03f6176489"
+checksum = "9dfa1e80484aeec8e3857c9900897f74ee836d6cc55f6f3ad6486bd33b018ef1"
 dependencies = [
  "bincode",
  "rmux-types",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.19",
 ]
 
 [[package]]
 name = "rmux-sdk"
-version = "0.10.0"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e0684ac39de5e707a3dfe6e21ef14299e9540097ed27d5de33300ab8eca50df3"
+checksum = "6e5064c2a2f3f88a8c89de33366c68c539915d708357f5bacfcf41704080e395"
 dependencies = [
  "libc",
+ "portable-atomic",
+ "rmux-bootstrap",
  "rmux-ipc",
  "rmux-os",
  "rmux-proto",
- "rustix",
+ "rmux-types",
  "serde",
  "serde_json",
  "signal-hook",
@@ -2871,9 +2889,9 @@ dependencies = [
 
 [[package]]
 name = "rmux-types"
-version = "0.10.0"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c591db0342827ab26e271262d3ecad75c72b6299e865ee45b2a15d9db85f3db"
+checksum = "588b10d4fff948319ca92a31ede2f075d7b45dc58b8d2870ee6874ff00c9d839"
 dependencies = [
  "serde",
 ]
