@@ -23,7 +23,7 @@ tracing-subscriber = { workspace = true, features = ["env-filter"] }
 anyhow.workspace = true
 chrono = "0.4"
 uuid = { version = "1", features = ["v4", "v7"] }
-dirs = "6"
+dirs = "7"
 rusqlite = { version = "0.31", features = ["bundled"] }
 regex.workspace = true
 glob = "0.3"
