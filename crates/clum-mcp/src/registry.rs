@@ -132,11 +132,8 @@ mod tests {
             quinn::ServerConfig::with_single_cert(vec![cert.cert.der().clone()], key).unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.cert.der().clone()).unwrap();
-        let server = quinn::Endpoint::server(
-            server_config,
-            "127.0.0.1:0".parse().unwrap(),
-        )
-        .unwrap();
+        let server =
+            quinn::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = server.local_addr().unwrap();
         let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
         client.set_default_client_config(

@@ -204,6 +204,9 @@ impl RecordingEncryptor {
         let kek = derive_kek(&ss.to_bytes(), epk.as_bytes(), server_pub.as_bytes(), &salt)?;
         let kek_cipher =
             Aes256Gcm::new_from_slice(&kek).map_err(|_| anyhow::anyhow!("invalid kek length"))?;
+        // INVARIANT: 全零 nonce 仅用于 KEK 包装 DEK。KEK 由每份录制一次性
+        // ECDH（随机 epk + 随机 salt）派生，同一 KEK 只加密这一次，不存在
+        // nonce 重用。若未来引入 KEK 复用，必须改为随机 nonce 并入 header。
         let wrapped_dek = kek_cipher
             .encrypt(Nonce::from_slice(&[0u8; 12]), dek.as_ref())
             .map_err(|_| anyhow::anyhow!("dek wrap failed"))?;
@@ -299,6 +302,7 @@ fn derive_kek(
     ikm.extend_from_slice(epk);
     ikm.extend_from_slice(server_pub);
     let hk = Hkdf::<Sha256>::new(Some(salt), &ikm);
+    // 零初始化只是输出缓冲：expand 立即全量填充（CodeQL 误报）。
     let mut okm = [0u8; 32];
     hk.expand(HKDF_INFO, &mut okm)
         .map_err(|_| anyhow::anyhow!("hkdf expand failed"))?;
@@ -306,6 +310,7 @@ fn derive_kek(
 }
 
 fn build_nonce(counter: u32, prefix: &[u8; NONCE_PREFIX_LEN]) -> [u8; 12] {
+    // 零初始化只是缓冲：下面两行立即全量覆盖（CodeQL 误报）。
     let mut nonce = [0u8; 12];
     nonce[..4].copy_from_slice(&counter.to_be_bytes());
     nonce[4..].copy_from_slice(prefix);
