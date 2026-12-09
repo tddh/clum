@@ -2,10 +2,17 @@
 
 ## [Unreleased]
 
+## [0.19.3] - 2026-12-09
+
+### Security
+- **serde_json 1.0.151 → 1.0.157**：消除 RUSTSEC-2026-0659 / 0649 / 0650（2026-12-06 公告；bool map key 反序列化非 UTF-8 错误串、RawValue from Map 跳过校验）。仅锁文件 semver bump。
+
 ### Fixed
 - **bridge/server 重启后 CLI relay 假活**（2026-12-09 事故）：server 的 `handle_agent_connection` 在 connect 时克隆 bridge 注册连接供整个 relay 会话复用，bridge 重启后所有在役 CLI forward/term 打在死连接上且 CLI 无从感知（`conn.closed()` 只监听 CLI→server 段）。现 relay 每条流现取 registry 当前连接，并 `select!` 监听 bridge 连接 `closed()`，死亡即 close CLI 连接触发其既有重连；`BridgeRegistry::register` 同名重注册改为替换并 close 旧连接，`unregister` 带 `stable_id` 条件摘除防晚到清理误删新连接。验证：tf001 bridge 重启后未碰 forward，3000 隧道 25s 内自愈（http 302）。
 - **bridge 到 rmux-daemon 的连接重建不再被在途请求阻塞**：`ProtocolProxy` 改以 `Arc<RwLock<Arc<ProtocolProxy>>>` 持有，读锁只取句柄立即释放；失效确认后后台探活重建、写锁仅换指针（e08d053 的持锁重建版本在 daemon 重启时全主机卡死）。relay 单方向半关不再立即拆流（push/pull 响应不被截断），仅对端连接已死时强制收尾。
 - 新增回归测试：registry 重注册替换/条件摘除（回环 QUIC 连接对）。
+- **clum-cli forward 任一方向结束即整条关闭**（e08d053）：relay 不再等两个方向都结束，远端先关而本地客户端保持空闲连接时隧道不再滞留；断线后按既有退避重连。
+- **crypto 零值告警处置**：CodeQL 3 条 critical 中 2 条为零初始化缓冲误报（dismiss false positive）；KEK 包装 DEK 的全零 nonce 因 KEK 每份录制一次性 ECDH 派生、只加密一次而不存在重用（dismiss won't fix），invariant 已注释于 `crypto.rs`。
 
 ### Changed
 - 设计不变量新增第 16 条「中继不得快照绑定对端连接（重启自愈）」，记录本次事故与锁纪律。
