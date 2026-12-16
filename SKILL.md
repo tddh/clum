@@ -178,7 +178,7 @@ clum 在命令规则引擎之前先做**角色能力判定**（`role → grant �
 |------|------|
 | **不得自行提权** | `clum-mcp role grant/bind/unbind`、`clum-mcp policy explain` 是 **server 本机管理命令**。不要通过 `exec`/Bash 自行调用它们修改策略；需要新权限时，向用户说明所需 capability 与目标主机，由管理员批准 |
 | **按 capability 理解拒绝** | 拒绝消息会指出缺少的 capability（如 `command:exec`、`command:read`、`file:write`、`session:attach`）。`command:read` 只允许显式标记为只读的 `exec`/`batch_exec` 命令；不要用其他工具绕过（例如缺 `file:write` 时改用 `exec` 重定向写文件） |
-| **CLI relay 同样受限** | `clum-cli term/forward/push/pull/list` 在连接建立时按 purpose 判定 capability；`replay` 的 HTTPS `/recordings` 也按 host + `recording:read` 判定。被拒绝时不要反复重连 |
+| **CLI relay 同样受限** | `clum-cli term/forward/push/pull/list` 在连接建立时按 purpose 判定 capability；`replay` 的 HTTPS `/recordings` 也按 host + `recording:read` 判定。被拒绝时不要反复重连。主机名不存在时服务端返回 `host not found: <host>`（不再表现为 `connection lost / closed by peer: 0`） |
 
 ### paste_buffer 是危险操作
 
@@ -260,6 +260,8 @@ close_pane(host="tf01", session_name="clum", pane_id="%0")  # ❌ 违反规则
 | `pager` | 分页器（less、more） | 发送 `q` 退出 |
 | `unknown` | 无法判断 | 用 `capture_pane` 查看文本自行判断 |
 
+> clum bridge 接入 rmux 0.11 后，会结合前台进程信息增强识别：vim/nano/emacs 等 → `editor`，less/more/man 等 → `pager`，python/node/mysql 等 → `repl`，其他非 shell 前台进程 → `running`；`password`/`confirm` 优先级最高，不会被前台进程覆盖；无可靠前台信息时回退屏幕启发式。
+
 ### 使用示例
 
 ```
@@ -289,7 +291,7 @@ wait_stable(host, session_name, pane_id)
 
 ## exec 安全检查
 
-`exec` 工具在执行命令前会检测终端状态。如果终端不在 `ready` 状态，或者**状态检测不可用**（fail-closed：precheck 传输失败、旧版 bridge 响应缺 `terminal_state` 字段），exec 都会拒绝执行并返回 `refused: true` + `error_code: "REFUSED_STATE"`，错误信息引导先 `capture_pane` 检查终端、必要时升级 bridge。
+`exec` 工具在执行命令前会检测终端状态。如果终端不在 `ready` 状态，或者**状态检测不可用**（fail-closed：precheck 传输失败、旧版 bridge 响应缺 `terminal_state` 字段），exec 都会拒绝执行并返回 `refused: true` + `error_code: "REFUSED_STATE"`，错误信息引导先 `capture_pane` 检查终端、必要时升级 bridge。若 precheck 的 `capture_pane` 明确返回业务错误（如 `PANE_NOT_FOUND`），则透传原始错误与错误码，不标记 `refused`。
 
 ### 为什么需要安全检查
 
@@ -488,7 +490,7 @@ Pane 管理？
 Window 管理？
 ├── 新建临时工作窗口 → `split_window`（返回 window_index + pane_id；后续调用显式传 pane_id）
 │   💡 临时窗口默认保留；用户说"清理"时 `close_window` 整窗回收，比逐 pane 判定所有权安全
-├── 关闭窗口 → `close_window`（⚠️ 需用户明确同意）
+├── 关闭窗口 → `close_window`（⚠️ 需用户明确同意；窗口不存在返回 `WINDOW_NOT_FOUND`，不会假成功）
 ├── 切换窗口 → `select_window`
 ├── 调整布局 → `select_layout`
 └── 重命名 → `rename_window`

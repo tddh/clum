@@ -25,11 +25,11 @@ if [ ! -f "$HOST_CERT" ] || [ ! -f "$HOST_KEY" ]; then
     exit 1
 fi
 
-# 1. 安装 rmux（helper 完整性 + 版本固定 0.10.0）
+# 1. 安装 rmux（helper 完整性 + 版本固定 0.11.0）
 #    不能只检测 `command -v rmux`——若主机只有手动拷贝的 bin 二进制（缺 libexec helper），
 #    会被误判为"已安装"而跳过修复（表现为 term 连上即退 / `private rmux helper not found`）。
 #    必须用 `rmux list-commands`（内部验证 helper 可达）+ 版本匹配作为判据。
-ssh "$REMOTE_HOST" 'RMUX_VERSION=0.10.0
+ssh "$REMOTE_HOST" 'RMUX_VERSION=0.11.0
 if command -v rmux >/dev/null 2>&1 && rmux list-commands >/dev/null 2>&1 \
     && [ "$(rmux -V 2>/dev/null | awk "{print \$2}")" = "$RMUX_VERSION" ]; then
     echo "rmux ${RMUX_VERSION} already installed and complete"

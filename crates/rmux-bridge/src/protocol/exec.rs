@@ -1,5 +1,5 @@
 use super::ProtocolProxy;
-use crate::terminal_state::detect_terminal_state;
+use crate::terminal_state::detect_terminal_state_with_foreground;
 use rmux_sdk::{PaneRespawnOptions, ProcessCommandSpec, ProcessSpec, SessionName};
 use serde_json::json;
 use std::path::PathBuf;
@@ -13,7 +13,7 @@ async fn pane_pre_context(pane: &rmux_sdk::Pane) -> (Option<String>, Option<Stri
         Err(_) => return (None, None),
     };
     let raw_text = snapshot.visible_text();
-    let state = detect_terminal_state(&raw_text, snapshot.cursor.col, snapshot.cursor.visible);
+    let state = detect_terminal_state_with_foreground(pane, &snapshot).await;
     let state_str = serde_json::to_value(state)
         .ok()
         .and_then(|v| v.as_str().map(String::from));

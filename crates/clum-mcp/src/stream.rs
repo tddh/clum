@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinHandle;
 
 use crate::transport::{connect_to_host_stream, recv_json_frame, send_json_frame};
@@ -21,7 +21,37 @@ pub struct StreamManager {
 
 struct StreamConnection {
     buffer: Arc<Mutex<VecDeque<String>>>,
+    notify: Arc<Notify>,
     reader_task: JoinHandle<()>,
+}
+
+async fn wait_for_stream_text(conn: &StreamConnection, timeout_ms: u64) -> serde_json::Value {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        // 先注册通知槽，再检查缓冲区，避免 push/notify 与检查之间的丢唤醒。
+        let notified = conn.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if let Some(text) = conn.buffer.lock().await.pop_front() {
+            return json!({"text": text});
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return json!({
+                "ok": false,
+                "text": "",
+                "error": format!("timeout after {}ms — stream_pane again to continue", timeout_ms)
+            });
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        if tokio::time::timeout(remaining, notified).await.is_err() {
+            return json!({
+                "ok": false,
+                "text": "",
+                "error": format!("timeout after {}ms — stream_pane again to continue", timeout_ms)
+            });
+        }
+    }
 }
 
 impl Drop for StreamConnection {
@@ -127,9 +157,11 @@ impl StreamManager {
 
             let tls = Arc::new(Mutex::new(tls));
             let buffer = Arc::new(Mutex::new(VecDeque::<String>::new()));
+            let notify = Arc::new(Notify::new());
 
             let tls_clone = Arc::clone(&tls);
             let buffer_clone = Arc::clone(&buffer);
+            let notify_clone = Arc::clone(&notify);
             let key_clone = key.clone();
             let streams_clone = Arc::clone(&self.streams);
 
@@ -141,14 +173,17 @@ impl StreamManager {
                     };
                     match text {
                         Ok(t) => {
-                            let mut buf = buffer_clone.lock().await;
-                            if buf.len() < MAX_BUFFER_SIZE {
-                                buf.push_back(t);
-                            } else {
-                                tracing::warn!(
-                                    "stream buffer full ({MAX_BUFFER_SIZE}), dropping data for {key_clone}"
-                                );
+                            {
+                                let mut buf = buffer_clone.lock().await;
+                                if buf.len() < MAX_BUFFER_SIZE {
+                                    buf.push_back(t);
+                                } else {
+                                    tracing::warn!(
+                                        "stream buffer full ({MAX_BUFFER_SIZE}), dropping data for {key_clone}"
+                                    );
+                                }
                             }
+                            notify_clone.notify_waiters();
                         }
                         Err(e) => {
                             tracing::debug!("stream reader for {key_clone} disconnected: {e}");
@@ -161,6 +196,7 @@ impl StreamManager {
 
             let conn = Arc::new(StreamConnection {
                 buffer,
+                notify,
                 reader_task,
             });
 
@@ -171,20 +207,7 @@ impl StreamManager {
             conn
         };
 
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-        loop {
-            if let Some(text) = conn.buffer.lock().await.pop_front() {
-                return Ok(json!({"text": text}));
-            }
-            if Instant::now() >= deadline {
-                return Ok(json!({
-                    "ok": false,
-                    "text": "",
-                    "error": format!("timeout after {}ms — stream_pane again to continue", timeout_ms)
-                }));
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        Ok(wait_for_stream_text(&conn, timeout_ms).await)
     }
 }
 
@@ -245,5 +268,27 @@ mod tests {
     async fn manager_starts_empty() {
         let mgr = StreamManager::new();
         assert_eq!(mgr.streams.lock().await.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn wait_for_stream_text_wakes_on_notify() {
+        let buffer = Arc::new(Mutex::new(VecDeque::new()));
+        let notify = Arc::new(Notify::new());
+        let conn = StreamConnection {
+            buffer: Arc::clone(&buffer),
+            notify: Arc::clone(&notify),
+            reader_task: tokio::spawn(std::future::pending::<()>()),
+        };
+        let buffer_clone = Arc::clone(&buffer);
+        let notify_clone = Arc::clone(&notify);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            buffer_clone.lock().await.push_back("hello".to_string());
+            notify_clone.notify_waiters();
+        });
+        let started = Instant::now();
+        let resp = wait_for_stream_text(&conn, 1_000).await;
+        assert_eq!(resp["text"], "hello");
+        assert!(started.elapsed() < Duration::from_millis(500));
     }
 }

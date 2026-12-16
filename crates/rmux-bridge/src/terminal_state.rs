@@ -1,3 +1,4 @@
+use rmux_sdk::{ForegroundSource, ForegroundState, Pane, PaneSnapshot};
 use serde::Serialize;
 
 /// 终端当前状态分类
@@ -164,6 +165,103 @@ pub fn detect_terminal_state(text: &str, cursor_col: u16, cursor_visible: bool) 
     }
 
     TerminalState::Unknown
+}
+
+const EDITOR_PROCESSES: &[&str] = &[
+    "vim", "vi", "nvim", "neovim", "nano", "pico", "emacs", "micro", "hx", "helix", "ed", "joe",
+    "mcedit",
+];
+const PAGER_PROCESSES: &[&str] = &["less", "more", "most", "man", "pg"];
+const REPL_PROCESSES: &[&str] = &[
+    "python",
+    "python2",
+    "python3",
+    "ipython",
+    "node",
+    "nodejs",
+    "irb",
+    "pry",
+    "mysql",
+    "psql",
+    "sqlite3",
+    "redis-cli",
+    "lua",
+    "ruby",
+    "perl",
+    "php",
+    "ghci",
+];
+const SHELL_PROCESSES: &[&str] = &[
+    "bash", "sh", "zsh", "fish", "dash", "ksh", "mksh", "tcsh", "csh", "ash", "busybox", "tmux",
+    "screen", "login",
+];
+
+fn normalized_process_name(raw: &str) -> String {
+    let base = raw
+        .rsplit('/')
+        .next()
+        .unwrap_or(raw)
+        .trim_start_matches('-')
+        .to_ascii_lowercase();
+    base.split('.').next().unwrap_or(&base).to_owned()
+}
+
+/// 将 best-effort 前台进程信息合并到启发式结果中。
+///
+/// 仅 `sources.command == Process` 可作为前台进程依据；shell 前景、未知来源、
+/// 无命令信息都保留启发式结果。`Password`/`Confirm` 的安全判定优先级最高。
+pub fn merge_terminal_state_with_foreground(
+    base: TerminalState,
+    foreground: Option<&ForegroundState>,
+) -> TerminalState {
+    if matches!(base, TerminalState::Password | TerminalState::Confirm) {
+        return base;
+    }
+    let Some(fg) = foreground else {
+        return base;
+    };
+    if fg.sources.command != Some(ForegroundSource::Process) {
+        return base;
+    }
+    let names: Vec<String> = [fg.command.as_deref(), fg.exe.as_deref()]
+        .into_iter()
+        .flatten()
+        .map(normalized_process_name)
+        .collect();
+    if names.is_empty() {
+        return base;
+    }
+    let is_any = |set: &[&str]| names.iter().any(|name| set.contains(&name.as_str()));
+    if is_any(EDITOR_PROCESSES) {
+        TerminalState::Editor
+    } else if is_any(PAGER_PROCESSES) {
+        TerminalState::Pager
+    } else if is_any(REPL_PROCESSES) {
+        TerminalState::Repl
+    } else if is_any(SHELL_PROCESSES) {
+        base
+    } else {
+        TerminalState::Running
+    }
+}
+
+/// 在启发式检测基础上按需查询 daemon 前台进程并合并结果。
+///
+/// 密码/确认提示不查询前台进程，保证审计脱敏优先级不变；查询失败或无
+/// 可靠前台来源时回退启发式结果。
+pub async fn detect_terminal_state_with_foreground(
+    pane: &Pane,
+    snapshot: &PaneSnapshot,
+) -> TerminalState {
+    let raw_text = snapshot.visible_text();
+    let base = detect_terminal_state(&raw_text, snapshot.cursor.col, snapshot.cursor.visible);
+    if matches!(base, TerminalState::Password | TerminalState::Confirm) {
+        return base;
+    }
+    match pane.foreground_state().await {
+        Ok(foreground) => merge_terminal_state_with_foreground(base, foreground.as_ref()),
+        Err(_) => base,
+    }
 }
 
 #[cfg(test)]
@@ -379,6 +477,91 @@ mod tests {
         assert_eq!(
             detect_terminal_state(text, 12, true),
             TerminalState::Unknown
+        );
+    }
+
+    fn foreground(
+        source: ForegroundSource,
+        command: Option<&str>,
+        exe: Option<&str>,
+    ) -> ForegroundState {
+        ForegroundState {
+            pid: Some(42),
+            command: command.map(str::to_owned),
+            cwd: None,
+            exe: exe.map(str::to_owned),
+            sources: rmux_sdk::ForegroundSources {
+                command: Some(source),
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn test_foreground_editor_overrides_ready() {
+        let fg = foreground(ForegroundSource::Process, Some("vim"), Some("/usr/bin/vim"));
+        assert_eq!(
+            merge_terminal_state_with_foreground(TerminalState::Ready, Some(&fg)),
+            TerminalState::Editor
+        );
+    }
+
+    #[test]
+    fn test_foreground_pager_and_repl() {
+        let pager = foreground(ForegroundSource::Process, Some("less"), None);
+        assert_eq!(
+            merge_terminal_state_with_foreground(TerminalState::Ready, Some(&pager)),
+            TerminalState::Pager
+        );
+        let repl = foreground(ForegroundSource::Process, Some("python3.12"), None);
+        assert_eq!(
+            merge_terminal_state_with_foreground(TerminalState::Unknown, Some(&repl)),
+            TerminalState::Repl
+        );
+    }
+
+    #[test]
+    fn test_foreground_non_shell_is_running_and_shell_keeps_base() {
+        let ssh = foreground(ForegroundSource::Process, Some("ssh"), None);
+        assert_eq!(
+            merge_terminal_state_with_foreground(TerminalState::Ready, Some(&ssh)),
+            TerminalState::Running
+        );
+        let shell = foreground(ForegroundSource::Process, Some("bash"), None);
+        assert_eq!(
+            merge_terminal_state_with_foreground(TerminalState::Ready, Some(&shell)),
+            TerminalState::Ready
+        );
+    }
+
+    #[test]
+    fn test_foreground_root_process_and_password_are_not_overridden() {
+        let root = foreground(
+            ForegroundSource::RootProcess,
+            Some("vim"),
+            Some("/usr/bin/vim"),
+        );
+        assert_eq!(
+            merge_terminal_state_with_foreground(TerminalState::Ready, Some(&root)),
+            TerminalState::Ready
+        );
+        let fg = foreground(ForegroundSource::Process, Some("vim"), None);
+        assert_eq!(
+            merge_terminal_state_with_foreground(TerminalState::Password, Some(&fg)),
+            TerminalState::Password
+        );
+        assert_eq!(
+            merge_terminal_state_with_foreground(TerminalState::Confirm, Some(&fg)),
+            TerminalState::Confirm
+        );
+    }
+
+    #[test]
+    fn test_foreground_uses_exe_basename() {
+        let fg = foreground(ForegroundSource::Process, None, Some("/usr/bin/nvim"));
+        assert_eq!(
+            merge_terminal_state_with_foreground(TerminalState::Unknown, Some(&fg)),
+            TerminalState::Editor
         );
     }
 }

@@ -13,7 +13,7 @@ echo "=== Deploying rmux-daemon to $REMOTE_HOST ==="
 #    注意：不能只检测 `command -v rmux`——若主机只有手动拷贝的 bin 二进制（缺 libexec helper），
 #    会被误判为"已安装"而跳过修复（表现为 term 连上即退 / `private rmux helper not found`）。
 #    必须用 `rmux list-commands`（内部验证 helper 可达）作为完整性判据。
-ssh "$REMOTE_HOST" 'RMUX_VERSION=0.10.0
+ssh "$REMOTE_HOST" 'RMUX_VERSION=0.11.0
 # 完整性判据：rmux list-commands（内部验证 helper 可达）+ 版本匹配
 if command -v rmux >/dev/null 2>&1 && rmux list-commands >/dev/null 2>&1 \
     && [ "$(rmux -V 2>/dev/null | awk "{print \$2}")" = "$RMUX_VERSION" ]; then

@@ -48,10 +48,10 @@ if [ -f /etc/profile.d/yunying.sh ] && [ ! -f /etc/profile.d/clum.sh ]; then
 fi
 MIGRATE_EOF
 
-# 1. Install rmux if needed (helper completeness + version pin 0.10.0)
+# 1. Install rmux if needed (helper completeness + version pin 0.11.0)
 #    `command -v rmux` alone misses partial installs (bin copied but libexec helper missing,
 #    symptom: term connects then immediately exits / "private rmux helper not found").
-ssh "$REMOTE" 'RMUX_VERSION=0.10.0
+ssh "$REMOTE" 'RMUX_VERSION=0.11.0
 if command -v rmux >/dev/null 2>&1 && rmux list-commands >/dev/null 2>&1 \
     && [ "$(rmux -V 2>/dev/null | awk "{print \$2}")" = "$RMUX_VERSION" ]; then
     echo "rmux ${RMUX_VERSION} already installed and complete"

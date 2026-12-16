@@ -1,5 +1,5 @@
 use super::ProtocolProxy;
-use crate::terminal_state::detect_terminal_state;
+use crate::terminal_state::detect_terminal_state_with_foreground;
 use anyhow::Result;
 use regex::Regex;
 use rmux_sdk::{
@@ -9,7 +9,67 @@ use rmux_sdk::{
 };
 use serde_json::json;
 use std::path::PathBuf;
+use std::sync::LazyLock;
 use tokio::sync::mpsc;
+
+static STREAM_ANSI_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\x1B(?:\[[0-?]*[ -/]*[@-~]|\](?:[^\x07\x1B]|\x1B\\)*(?:\x07|\x1B\\)|[@-Z\\-_])")
+        .expect("invalid stream ANSI regex")
+});
+
+/// 将任意字节流增量解码为 UTF-8：保留跨 chunk 的未完成多字节序列，
+/// 对确认非法的字节使用 U+FFFD（保持 from_utf8_lossy 语义）。
+struct StreamUtf8Decoder {
+    pending: Vec<u8>,
+}
+
+impl StreamUtf8Decoder {
+    fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.pending.clear();
+    }
+
+    fn push(&mut self, chunk: &[u8]) -> String {
+        self.pending.extend_from_slice(chunk);
+        let mut out = String::new();
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(s) => {
+                    out.push_str(s);
+                    self.pending.clear();
+                    break;
+                }
+                Err(e) => {
+                    let valid_up_to = e.valid_up_to();
+                    if valid_up_to > 0 {
+                        out.push_str(
+                            std::str::from_utf8(&self.pending[..valid_up_to]).unwrap_or_default(),
+                        );
+                    }
+                    match e.error_len() {
+                        Some(bad) => {
+                            let end = valid_up_to + bad;
+                            out.push_str(&String::from_utf8_lossy(&self.pending[valid_up_to..end]));
+                            self.pending.drain(..end);
+                        }
+                        None => {
+                            if valid_up_to > 0 {
+                                self.pending.drain(..valid_up_to);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+}
 
 impl ProtocolProxy {
     pub async fn handle_attach_session(&self, name: &str) -> serde_json::Value {
@@ -51,28 +111,35 @@ impl ProtocolProxy {
         let (tx, rx) = mpsc::channel(256);
         // Rebase 关键帧是 ANSI 字节，剥离后转发以保持旧实现"首条纯文本快照"语义（不能去掉空行/命令回显，
         // 否则破坏流式增量语义，故不用 clean_text）。Bytes 增量与旧实现一致（含 ANSI）。
-        let ansi_re = Regex::new(
-            r"\x1B(?:\[[0-?]*[ -/]*[@-~]|\](?:[^\x07\x1B]|\x1B\\)*(?:\x07|\x1B\\)|[@-Z\\-_])",
-        )
-        .unwrap();
         tokio::spawn(async move {
-            while let Ok(Some(event)) = stream.next().await {
-                let text = match event {
+            let mut decoder = StreamUtf8Decoder::new();
+            loop {
+                match stream.next().await {
                     // 权威关键帧：重置消费端状态后喂入（剥离 ANSI 后为纯文本快照，等价旧首条 visible_text）
-                    PaneRecoveryEvent::Rebase(rebase) => {
-                        let raw = String::from_utf8_lossy(&rebase.keyframe).to_string();
-                        ansi_re.replace_all(&raw, "").to_string()
+                    Ok(Some(PaneRecoveryEvent::Rebase(rebase))) => {
+                        decoder.reset();
+                        let raw = String::from_utf8_lossy(&rebase.keyframe);
+                        let text = STREAM_ANSI_RE.replace_all(&raw, "").to_string();
+                        if tx.send(text).await.is_err() {
+                            break;
+                        }
                     }
-                    PaneRecoveryEvent::Bytes { bytes, .. } => {
-                        String::from_utf8_lossy(&bytes).to_string()
+                    Ok(Some(PaneRecoveryEvent::Bytes { bytes, .. })) => {
+                        let text = decoder.push(&bytes);
+                        if !text.is_empty() && tx.send(text).await.is_err() {
+                            break;
+                        }
                     }
                     // 生命周期事件与流结束：不转发文本
-                    PaneRecoveryEvent::Lifecycle(_) | PaneRecoveryEvent::End(_) => continue,
-                    // non_exhaustive 兜底
-                    _ => continue,
-                };
-                if tx.send(text).await.is_err() {
-                    break;
+                    Ok(Some(PaneRecoveryEvent::Lifecycle(_) | PaneRecoveryEvent::End(_))) => {
+                        continue
+                    }
+                    Ok(Some(_)) => continue,
+                    Ok(None) => break,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "subscribe_pane_output stream failed");
+                        break;
+                    }
                 }
             }
         });
@@ -240,19 +307,11 @@ impl ProtocolProxy {
                     let pane_info = info.panes.iter().find(|p| p.id == pane_id);
                     let (terminal_state, cursor_info) = match pane.snapshot().await {
                         Ok(snapshot) => {
-                            let raw_text = snapshot.visible_text();
-                            let state = detect_terminal_state(
-                                &raw_text,
-                                snapshot.cursor.col,
-                                snapshot.cursor.visible,
-                            );
+                            let state =
+                                detect_terminal_state_with_foreground(&pane, &snapshot).await;
                             (
                                 serde_json::to_value(state).unwrap_or(serde_json::Value::Null),
-                                json!({
-                                    "row": snapshot.cursor.row,
-                                    "col": snapshot.cursor.col,
-                                    "visible": snapshot.cursor.visible,
-                                }),
+                                ProtocolProxy::cursor_json(&snapshot),
                             )
                         }
                         Err(_) => (serde_json::Value::Null, serde_json::Value::Null),
@@ -380,23 +439,14 @@ impl ProtocolProxy {
         }
     }
 
+    /// 0.10 daemon 在 `pane_start_command` 含 `%` 时返回未转义字段，SDK 解析会报
+    /// `invalid percent escape digit`，导致该 session 内所有 `pane.info()` 失败。
+    /// SDK discovery 失败时退回 `rmux list-panes` 原始文本解析，保留全部过滤条件。
     async fn find_panes_cli_fallback(&self, args: &serde_json::Value) -> serde_json::Value {
         let socket = self.socket_path();
-        let session_filter = args["session_name"].as_str();
-        let title_filter = args["title"].as_str();
-
-        let mut cmd_args = vec!["-S", socket, "list-panes", "-s"];
-        let target_val;
-        if let Some(s) = session_filter {
-            cmd_args.push("-t");
-            target_val = s.to_string();
-            cmd_args.push(&target_val);
-        }
-        cmd_args.push("-F");
-        cmd_args.push("#{session_name}\t#{window_index}\t#{pane_index}\t#{pane_id}\t#{pane_title}\t#{pane_current_command}\t#{pane_dead}\t#{pane_pid}\t#{pane_current_path}");
-
+        let format = "#{session_name}\x1f#{session_id}\x1f#{window_id}\x1f#{window_index}\x1f#{pane_index}\x1f#{pane_id}\x1f#{pane_title}\x1f#{pane_dead}\x1f#{pane_pid}\x1f#{pane_current_path}\x1f#{pane_current_command}\x1f#{pane_start_command}";
         let output = match tokio::process::Command::new("rmux")
-            .args(&cmd_args)
+            .args(["-S", socket, "list-panes", "-a", "-F", format])
             .output()
             .await
         {
@@ -407,30 +457,101 @@ impl ProtocolProxy {
             Err(e) => return json!({"ok": false, "error": format!("rmux CLI spawn failed: {e}")}),
         };
 
+        let session_filter = args["session_name"].as_str();
+        let title_filter = args["title"].as_str();
+        let title_prefix = args["title_prefix"].as_str();
+        let command_contains = args["command_contains"].as_str();
+        let cwd_contains = args["cwd_contains"].as_str();
+        let window_filter = args["window_index"].as_u64().map(|v| v as u32);
+        let running = args["running"].as_bool().unwrap_or(false);
+        let exited = args["exited"].as_bool().unwrap_or(false);
+
         let mut panes: Vec<serde_json::Value> = Vec::new();
         for line in output.lines() {
-            let parts: Vec<&str> = line.splitn(9, '\t').collect();
-            if parts.len() < 9 {
+            let parts: Vec<&str> = line.splitn(12, '\x1f').collect();
+            if parts.len() < 12 {
                 continue;
             }
-            let title = parts[4];
+            let session_name = parts[0];
+            let title = parts[6];
+            let window_index: u32 = parts[3].parse().unwrap_or(0);
+            let pane_index: u32 = parts[4].parse().unwrap_or(0);
+            let dead = parts[7] == "1";
+            let pid: Option<u32> = parts[8].parse().ok().filter(|p| *p > 0);
+            let cwd = parts[9];
+            let current_command = parts[10];
+            let start_command_raw = parts[11].trim();
+            let start_command = start_command_raw
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(start_command_raw);
+
+            if let Some(f) = session_filter {
+                if session_name != f {
+                    continue;
+                }
+            }
             if let Some(f) = title_filter {
                 if title != f {
                     continue;
                 }
             }
-            let dead = parts[6] == "1";
-            panes.push(json!({
-                "pane_id": parts[3],
-                "session_name": parts[0],
-                "window_index": parts[1].parse::<u32>().unwrap_or(0),
-                "pane_index": parts[2].parse::<u32>().unwrap_or(0),
+            if let Some(f) = title_prefix {
+                if !title.starts_with(f) {
+                    continue;
+                }
+            }
+            if let Some(f) = command_contains {
+                if !current_command.contains(f) && !start_command.contains(f) {
+                    continue;
+                }
+            }
+            if let Some(f) = cwd_contains {
+                if !cwd.contains(f) {
+                    continue;
+                }
+            }
+            if let Some(idx) = window_filter {
+                if window_index != idx {
+                    continue;
+                }
+            }
+            if running && dead {
+                continue;
+            }
+            if exited && !dead {
+                continue;
+            }
+
+            let process = if dead {
+                "exited"
+            } else if pid.is_some() {
+                "running"
+            } else {
+                "unknown"
+            };
+            let command = if start_command.is_empty() {
+                None
+            } else {
+                Some(vec![start_command.to_string()])
+            };
+            let mut obj = json!({
+                "pane_id": parts[5],
+                "session_name": session_name,
+                "session_id": parts[1],
+                "window_id": parts[2],
+                "window_index": window_index,
+                "pane_index": pane_index,
                 "title": title,
-                "command": parts[5],
-                "working_directory": parts[8],
-                "process": if dead { "exited" } else { "running" },
-                "pid": parts[7].parse::<u32>().ok(),
-            }));
+                "command": command,
+                "working_directory": cwd,
+                "process": process,
+                "tags": [],
+            });
+            if let Some(p) = pid {
+                obj["pid"] = json!(p);
+            }
+            panes.push(obj);
         }
         json!({"ok": true, "panes": panes, "count": panes.len(), "fallback": true})
     }
@@ -574,84 +695,67 @@ impl ProtocolProxy {
     }
 
     pub async fn handle_get_pane_by_title(&self, title: &str) -> serde_json::Value {
-        match self.rmux.get_pane_by_title(title).await {
-            Ok(pane) => {
-                let (pane_title, title_error) = match pane.title().await {
-                    Ok(t) => (t.unwrap_or_default(), None),
-                    Err(e) => (String::new(), Some(e.to_string())),
+        match self.rmux.find_panes().title(title).all().await {
+            Ok(mut panes) if panes.len() == 1 => {
+                let d = panes.remove(0);
+                let (process_str, pid): (String, Option<u32>) = match d.process {
+                    PaneProcessState::Unknown => ("unknown".to_string(), None),
+                    PaneProcessState::Running { pid } => ("running".to_string(), pid),
+                    PaneProcessState::Exited => ("exited".to_string(), None),
+                    _ => ("unknown".to_string(), None),
                 };
-                let (pane_id, id_error) = match pane.id().await {
-                    Ok(id) => (id, None),
-                    Err(e) => (None, Some(e.to_string())),
-                };
-                match pane.info().await {
-                    Ok(info) => {
-                        let pane_info = info
-                            .panes
-                            .iter()
-                            .find(|p| pane_id.as_ref().is_some_and(|id| p.id == *id));
-                        match pane_info {
-                            Some(p) => {
-                                let (process_str, pid): (String, Option<u32>) = match &p.process {
-                                    PaneProcessState::Unknown => ("unknown".to_string(), None),
-                                    PaneProcessState::Running { pid } => {
-                                        ("running".to_string(), *pid)
-                                    }
-                                    PaneProcessState::Exited => ("exited".to_string(), None),
-                                    _ => ("unknown".to_string(), None),
-                                };
-                                let mut obj = json!({
-                                    "pane_id": format!("{}", p.id),
-                                    "session_id": format!("{}", p.session_id),
-                                    "window_id": format!("{}", p.window_id),
-                                    "pane_index": p.index,
-                                    "title": pane_title,
-                                    "command": p.command,
-                                    "working_directory": p.working_directory,
-                                    "process": process_str,
-                                    "tags": p.tags,
-                                });
-                                if let Some(p) = pid {
-                                    obj["pid"] = json!(p);
-                                }
-                                let mut resp = json!({"ok": true, "found": true, "pane": obj});
-                                if let Some(e) = title_error {
-                                    resp["title_error"] = json!(e);
-                                }
-                                if let Some(e) = id_error {
-                                    resp["id_error"] = json!(e);
-                                }
-                                resp
-                            }
-                            None => {
-                                let mut resp = json!({"ok": false, "found": false, "error": format!("no pane found with title: {}", title)});
-                                if let Some(e) = title_error {
-                                    resp["title_error"] = json!(e);
-                                }
-                                if let Some(e) = id_error {
-                                    resp["id_error"] = json!(e);
-                                }
-                                resp
-                            }
-                        }
-                    }
-                    Err(e) => json!({"ok": false, "error": e.to_string()}),
+                let mut obj = json!({
+                    "pane_id": format!("{}", d.pane_id),
+                    "session_id": format!("{}", d.session_id),
+                    "window_id": format!("{}", d.window_id),
+                    "pane_index": d.pane_index,
+                    "title": d.title.unwrap_or_default(),
+                    "command": d.command,
+                    "working_directory": d.working_directory,
+                    "process": process_str,
+                    "tags": d.tags,
+                });
+                if let Some(p) = pid {
+                    obj["pid"] = json!(p);
                 }
+                json!({"ok": true, "found": true, "pane": obj})
             }
+            Ok(panes) if panes.is_empty() => {
+                json!({"ok": false, "found": false, "error": format!("no pane found with title: {}", title)})
+            }
+            Ok(panes) => json!({
+                "ok": false,
+                "found": false,
+                "error": format!(
+                    "strict discovery violation: expected 1 match for title {:?}, found {}",
+                    title,
+                    panes.len()
+                )
+            }),
             Err(e) => {
                 tracing::warn!("get_pane_by_title SDK failed, falling back to CLI: {e}");
-                let args = json!({"title": title});
-                let result = self.find_panes_cli_fallback(&args).await;
-                if result["ok"].as_bool().unwrap_or(false) {
-                    let panes = result["panes"].as_array();
-                    match panes.and_then(|p| p.first()) {
-                        Some(pane) => {
-                            json!({"ok": true, "found": true, "pane": pane, "fallback": true})
-                        }
-                        None => json!({"ok": true, "found": false, "fallback": true}),
+                let result = self.find_panes_cli_fallback(&json!({"title": title})).await;
+                if !result["ok"].as_bool().unwrap_or(false) {
+                    return result;
+                }
+                match result["panes"].as_array().map(|a| a.as_slice()) {
+                    Some([pane]) => {
+                        json!({"ok": true, "found": true, "pane": pane, "fallback": true})
                     }
-                } else {
-                    result
+                    Some([]) | None => json!({
+                        "ok": false,
+                        "found": false,
+                        "error": format!("no pane found with title: {}", title)
+                    }),
+                    Some(panes) => json!({
+                        "ok": false,
+                        "found": false,
+                        "error": format!(
+                            "strict discovery violation: expected 1 match for title {:?}, found {}",
+                            title,
+                            panes.len()
+                        )
+                    }),
                 }
             }
         }
@@ -887,5 +991,28 @@ impl ProtocolProxy {
             .has_capability("sdk.pane.raw_recovery")
             .await
             .unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StreamUtf8Decoder;
+
+    #[test]
+    fn decoder_preserves_multibyte_sequence_across_chunks() {
+        let mut decoder = StreamUtf8Decoder::new();
+        let emoji = "😀".as_bytes();
+        assert_eq!(decoder.push(&emoji[..2]), "");
+        assert_eq!(decoder.push(&emoji[2..]), "😀");
+    }
+
+    #[test]
+    fn decoder_replaces_invalid_bytes_and_resets_pending() {
+        let mut decoder = StreamUtf8Decoder::new();
+        assert_eq!(decoder.push(&[0xff]), "\u{FFFD}");
+        let emoji = "😀".as_bytes();
+        assert_eq!(decoder.push(&emoji[..2]), "");
+        decoder.reset();
+        assert_eq!(decoder.push(b"ok"), "ok");
     }
 }

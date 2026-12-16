@@ -260,7 +260,7 @@ where
     // Capture terminal state before sending any keys. If the terminal is not in
     // "ready" state (e.g. editor, pager, password prompt), refuse to execute
     // to prevent command injection into non-shell contexts.
-    let precheck_state = {
+    let precheck_resp = {
         let check_req = json!({
             "type": "capture_pane",
             "session_name": session_name,
@@ -269,7 +269,7 @@ where
         });
         match send_json_frame(stream, &check_req).await {
             Ok(_) => match recv_json_frame(stream).await {
-                Ok(resp) => resp.get("terminal_state").cloned(),
+                Ok(resp) => Some(resp),
                 Err(e) => {
                     tracing::warn!(error = %e, "precheck: failed to receive capture_pane response");
                     None
@@ -281,6 +281,32 @@ where
             }
         }
     };
+
+    // capture_pane 明确返回业务错误（如 pane 不存在）时透传原始错误，
+    // 不能当作 terminal_state 不可用而误标为 REFUSED_STATE。
+    if let Some(resp) = &precheck_resp {
+        if resp.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+            let msg = resp
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("capture_pane precheck failed")
+                .to_string();
+            return SendOutcome::Done(ExecResult {
+                ok: false,
+                output: String::new(),
+                exit_code: None,
+                duration_ms: 0,
+                error: Some(msg),
+                terminal_state: None,
+                cursor: None,
+                pre_terminal_state: None,
+                refused: false,
+            });
+        }
+    }
+    let precheck_state = precheck_resp
+        .as_ref()
+        .and_then(|resp| resp.get("terminal_state").cloned());
 
     // fail-closed (SEC-004)：探测不可用（传输失败或响应缺 terminal_state）时拒绝执行，
     // 禁止把命令注入状态未验证的终端。
@@ -1254,6 +1280,37 @@ mod tests {
         let mut stream = client;
         let outcome = exec_send(&mut stream, "clum", "%0", "ls", 5000).await;
         assert_refused(outcome, "unknown", "capture_pane");
+    }
+
+    #[tokio::test]
+    async fn exec_send_reports_capture_error_without_refused() {
+        // pane 不存在时 capture_pane 返回业务错误：必须透传为 PANE_NOT_FOUND，
+        // 不能因为缺少 terminal_state 被误判成 REFUSED_STATE。
+        let mut stream = mock_bridge(|req| match req["type"].as_str() {
+            Some("capture_pane") => json!({
+                "ok": false,
+                "error": "pane id %9999 was not found in session clum",
+                "error_code": "PANE_NOT_FOUND",
+            }),
+            _ => json!({"ok": false, "error": "unexpected"}),
+        })
+        .await;
+        let outcome = exec_send(&mut stream, "clum", "%9999", "ls", 5000).await;
+        match outcome {
+            SendOutcome::Done(r) => {
+                assert!(!r.refused, "pane 不存在不是安全检查拒绝");
+                assert!(r.terminal_state.is_none());
+                let err = r.error.unwrap_or_default();
+                assert!(
+                    err.contains("pane id %9999 was not found"),
+                    "应透传 bridge 原始错误: {err}"
+                );
+                let mut envelope = json!({"ok": false, "error": err});
+                crate::error::enrich_error(&mut envelope);
+                assert_eq!(envelope["error_code"], "PANE_NOT_FOUND");
+            }
+            SendOutcome::Sent(_) => panic!("pane 不存在不应发送命令"),
+        }
     }
 
     #[tokio::test]

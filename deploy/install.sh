@@ -120,7 +120,7 @@ chmod 600 /etc/clum/bridge.env
 # 仅检测 command -v rmux 会漏掉"只拷了 bin 二进制、缺 libexec/rmux/rmux helper"的残缺安装
 # （表现为 term 连上即退 / private rmux helper not found），用 `rmux list-commands`
 # （内部验证 helper 可达）作为完整性判据。官方脚本下载完整包并强制安装三件套。
-RMUX_VERSION=0.10.0
+RMUX_VERSION=0.11.0
 if ! command -v rmux >/dev/null 2>&1 \
     || ! rmux list-commands >/dev/null 2>&1 \
     || [ "$(rmux -V 2>/dev/null | awk '{print $2}')" != "$RMUX_VERSION" ]; then

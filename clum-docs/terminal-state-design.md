@@ -2,6 +2,7 @@
 
 > 状态：Final v5（经 Oracle 审查 + PiloTY 对比 + E2E 测试验证） | 日期：2026-07-14
 > 实施后注（2026-09-12 核验）：文中"当前/变更后"对照以 `crates/rmux-bridge/src/terminal_state.rs` 实现为准；实现侧另新增 zsh 主题（agnoster/p10k）中线标记、vim 检测等测试用例；§6.1 个别测试期望值已被实现修正（见该测试处更正注）。
+> 实施后注（2026-12-16）：clum bridge 接入 rmux 0.11 后，`detect_terminal_state_with_foreground` 在屏幕启发式之外查询 `pane.foreground_state()`，仅信任 `sources.command == Process`：前台 vim/nano/emacs 等归为 `editor`，less/more/man 等归为 `pager`，python/node/mysql 等归为 `repl`，其他非 shell 进程归为 `running`；shell 前景保留启发式结果，`password`/`confirm` 优先级最高，查询失败或仅 `RootProcess` 时回退启发式。枚举、响应字段与 exec fail-closed 门禁语义不变。
 
 ---
 

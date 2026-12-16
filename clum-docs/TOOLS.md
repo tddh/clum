@@ -238,7 +238,7 @@
 | `pane_id` | string | | 可选，省略时自动探测 |
 | `timeout_ms` | number | ❌ (默认 10000) |
 
-**返回** `{"text": "新增输出内容..."}`；超时返回 `{"ok": false, "text": "", "error": "timeout after ...ms — call stream_pane again to continue"}`（再次调用即可继续，不是错误状态）；流断开时错误信息中会说明。
+**返回** `{"text": "新增输出内容..."}`；超时返回 `{"ok": false, "text": "", "error": "timeout after ...ms — stream_pane again to continue"}`（再次调用即可继续，不是错误状态）；上游流断开后不会继续收到数据，后续等待会超时。输出按跨 chunk UTF-8 增量重组，等待新数据为事件唤醒（非 100ms ping 轮询）。
 
 > 服务端为每个 pane 维护最多 10000 帧的内部缓冲——消费不及时会丢弃帧（记日志告警），长时间不调用流将丢失中间输出。
 
@@ -312,6 +312,8 @@
 | `exited` | boolean | | 仅已退出 |
 
 **返回** `{"ok": true, "panes": [{"pane_id": "%2", "session_name": "clum", "window_index": 0, "title": "nginx-log", "command": [...], "working_directory": "/var/log", "process": "running", "pid": 12345}], "count": 1}`
+
+> SDK discovery 失败时（如 `pane_start_command` 含字面 `%` 触发 rmux 0.11 的 percent-escape 解析错误）自动回退 `rmux list-panes` CLI，响应额外带 `"fallback": true`，过滤参数与主要字段语义保持一致（`tags` 固定为空、`command` 为启动命令单元素数组）。
 
 ### `find_sessions`
 
@@ -397,7 +399,7 @@
 | `max_lines` | integer | | 保留输出的最后 N 行（默认 200，0=不限制）。完整输出始终从 scrollback 捕获，此参数仅截断返回量 |
 | `clear_screen` | boolean | | 执行前是否清屏，默认 false |
 
-> **安全检查（fail-closed）**：exec 执行前会检测终端状态。如果终端不在 `ready` 状态（如 vim、less、password prompt、REPL 等），exec 会拒绝执行并返回 `refused: true`；**状态检测不可用时（快照失败、传输错误、旧版 bridge 无 terminal_state 字段）同样拒绝，不会缺字段放行**（自 0.17.1 起 fail-closed）。这是为了防止命令注入到非 shell 环境。
+> **安全检查（fail-closed）**：exec 执行前会检测终端状态。如果终端不在 `ready` 状态（如 vim、less、password prompt、REPL 等），exec 会拒绝执行并返回 `refused: true`；**状态检测不可用时（快照失败、传输错误、旧版 bridge 无 terminal_state 字段）同样拒绝，不会缺字段放行**（自 0.17.1 起 fail-closed）。这是为了防止命令注入到非 shell 环境。若 precheck 的 `capture_pane` 明确返回业务错误（如 `PANE_NOT_FOUND`），则透传原始错误与错误码，不标记 `refused`。
 
 **新增响应字段**：
 - `pre_terminal_state`：执行前检测到的终端状态（`ready` / `running` / `password` / `confirm` / `repl` / `editor` / `pager` / `unknown`）
@@ -440,6 +442,8 @@
 
 超时同样回填 `partial_output`/`terminal_state`/`cursor`（终端此刻的可见文本与状态）。
 
+> daemon 支持 `sdk.pane.state_events` 时使用 `Exited`/`Closed` 事件等待退出；事件不可用、订阅失败或流异常时回退 100ms `pane.info()` 轮询。响应字段契约不变。
+
 ### `collect_until_exit`
 
 收集 pane 从此刻到进程退出的全部输出。适合大输出量的命令。
@@ -455,7 +459,9 @@
 | `timeout_ms` | number | | 超时毫秒数，默认 60000 |
 | `starting_at` | string | | `"now"`（默认，从最新输出后开始）或 `"oldest"`（从保留的最旧输出开始） |
 
-**返回** `{"ok": true, "output": "<base64>", "collected_bytes": 4096, "exit_code": 0, "signal": null, "truncated": false, "duration_ms": 1234}`
+**返回** `{"ok": true, "output": "<base64>", "collected_bytes": 4096, "exit_code": 0, "signal": null, "truncated": false, "lagged": false, "missed_events": 0}`
+
+> daemon 支持 `sdk.pane.state_events` 时组合 `output_stream` 与退出状态事件收集（不再走 SDK 内部 25ms `pane.info()` 轮询）；旧 daemon 回退原 SDK 路径。超时与截断/丢事件字段语义不变。
 
 > ⚠️ **超时行为**：超时后**收集被取消（已收集的字节丢失）**，但远端进程**继续运行**（与 `exec` 类似，命令不会被杀）。可用 `capture_pane` 查看进度或 `wait_for_text` 等完成标志。如果你需要"fire and forget"式的长时间执行且保留输出，请用 `shell_command` + 后期 `capture_pane`/`wait_for_text`，而不是 `collect_until_exit`。
 
@@ -630,7 +636,7 @@
 | `session_name` | string | | default `clum` |
 | `window_index` | integer | ✅ |
 
-**返回** `{"ok": true, "closed": true}`
+**返回** `{"ok": true, "closed": true}`；窗口不存在时返回 `{"ok": false, "error": "window not found: <session>:<window_index>", "error_code": "WINDOW_NOT_FOUND"}`
 
 ### `rename_window`
 
@@ -1007,7 +1013,7 @@ clum-mcp audit cleanup [--db <path>] [--older-than <days>] [--max-size <mb>]
 
 ### CLI 通道边界
 
-`clum-cli term/forward/push/pull/list` 走 QUIC 服务端中继，**不经过**本规则引擎，也没有逐命令裁决与命令级审计；连接建立时按 purpose 做 capability 判定（`term` 还需 `session:attach` + `terminal:input` + `session:read`）。它是持 API Key 的人类通道；Agent 不得通过 Bash 调用 `clum-cli` 绕过 MCP 工具。`clum-cli replay` 不走中继，而是 HTTPS `GET /recordings`，按 host + `recording:read` + selector 判定。
+`clum-cli term/forward/push/pull/list` 走 QUIC 服务端中继，**不经过**本规则引擎，也没有逐命令裁决与命令级审计；连接建立时按 purpose 做 capability 判定（`term` 还需 `session:attach` + `terminal:input` + `session:read`）。它是持 API Key 的人类通道；Agent 不得通过 Bash 调用 `clum-cli` 绕过 MCP 工具。主机名不存在时服务端返回 `host not found: <host>`，客户端会显示 `server rejected connection: host not found: <host>`，不再只报 `connection lost / closed by peer: 0`。`clum-cli replay` 不走中继，而是 HTTPS `GET /recordings`，按 host + `recording:read` + selector 判定。
 
 ## 快速参考
 

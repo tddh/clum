@@ -1,5 +1,5 @@
 use super::ProtocolProxy;
-use rmux_sdk::SessionName;
+use rmux_sdk::{SessionName, WindowCloseOutcome};
 use serde_json::json;
 
 impl ProtocolProxy {
@@ -58,8 +58,29 @@ impl ProtocolProxy {
             Err(e) => return json!({"ok": false, "error": e.to_string()}),
         };
         let window = session.window(window_index);
-        match window.close().await {
-            Ok(_outcome) => json!({"ok": true, "closed": true}),
+        Self::close_window_response(session_name, window_index, window.close().await)
+    }
+
+    /// SDK 对已不存在的 window 会返回 `AlreadyClosed`（stale handle 语义），
+    /// 不能据此向调用方报告 ok；只有真正完成 close 的 `Closed` 才算成功。
+    fn close_window_response(
+        session_name: &str,
+        window_index: u32,
+        outcome: rmux_sdk::Result<WindowCloseOutcome>,
+    ) -> serde_json::Value {
+        match outcome {
+            Ok(WindowCloseOutcome::Closed { .. }) => json!({"ok": true, "closed": true}),
+            Ok(WindowCloseOutcome::AlreadyClosed { .. }) => json!({
+                "ok": false,
+                "error": format!("window not found: {}:{}", session_name, window_index),
+            }),
+            Ok(_) => json!({
+                "ok": false,
+                "error": format!(
+                    "unexpected close_window outcome for {}:{}",
+                    session_name, window_index
+                ),
+            }),
             Err(e) => json!({"ok": false, "error": e.to_string()}),
         }
     }
@@ -288,5 +309,35 @@ mod tests {
         assert_eq!(resp["ok"], json!(true));
         assert_eq!(resp["window_index"], json!(2));
         assert!(resp["pane_id"].is_null());
+    }
+
+    #[test]
+    fn close_window_already_closed_reports_window_not_found() {
+        let target = rmux_sdk::WindowRef::new(SessionName::new("clum").unwrap(), 9999);
+        let resp = ProtocolProxy::close_window_response(
+            "clum",
+            9999,
+            Ok(WindowCloseOutcome::AlreadyClosed { target }),
+        );
+        assert_eq!(resp["ok"], json!(false));
+        assert_eq!(resp["error"], json!("window not found: clum:9999"));
+        assert_eq!(
+            clum_core::error_code::classify_error_message(
+                resp["error"].as_str().unwrap_or_default()
+            ),
+            clum_core::error_code::CODE_WINDOW_NOT_FOUND
+        );
+    }
+
+    #[test]
+    fn close_window_closed_still_reports_success() {
+        let active = rmux_sdk::WindowRef::new(SessionName::new("clum").unwrap(), 0);
+        let resp = ProtocolProxy::close_window_response(
+            "clum",
+            1,
+            Ok(WindowCloseOutcome::Closed { active }),
+        );
+        assert_eq!(resp["ok"], json!(true));
+        assert_eq!(resp["closed"], json!(true));
     }
 }

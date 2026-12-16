@@ -107,7 +107,7 @@
 
 ## 12. 外部依赖集中点
 
-**约定**：`rmux-sdk`（0.10，wire 8）仅由 `rmux-bridge` 依赖；MCP 与 CLI 不感知 rmux 细节。SDK 升级历史上发生过硬切断（wire 5→8 会话全丢），升级窗口需整链同步。
+**约定**：`rmux-sdk`（0.11，wire 9）仅由 `rmux-bridge` 依赖；MCP 与 CLI 不感知 rmux 细节。SDK 升级历史上发生过硬切断（wire 5→8 会话全丢），升级窗口需整链同步。
 
 **理由**：把外部变更半径限制在单一 crate 内。
 

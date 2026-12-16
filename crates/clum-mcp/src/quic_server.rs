@@ -475,6 +475,26 @@ async fn handle_push_stream(
     Ok(())
 }
 
+/// 发送 agent_connect 拒绝 ack 后优雅结束连接。
+///
+/// 只写帧就返回会让 `conn` 立刻 drop，QUIC 以 APPLICATION_CLOSE(0) 结束；
+/// 客户端还在等 ack 时只看到 "closed by peer: 0"，拿不到 `host not found`
+/// 这类拒绝原因。先 `finish()` 发送方向，等对端读到 ack 后关闭连接（带超时兜底）。
+async fn reject_agent_connection(
+    conn: &quinn::Connection,
+    send: &mut quinn::SendStream,
+    error: &str,
+) -> anyhow::Result<()> {
+    write_frame(
+        send,
+        &serde_json::json!({"type": "agent_ack", "ok": false, "error": error}),
+    )
+    .await?;
+    send.finish()?;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), conn.closed()).await;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_agent_connection(
     conn: quinn::Connection,
@@ -512,8 +532,7 @@ async fn handle_agent_connection(
                 authenticated = true;
             }
             None => {
-                write_frame(&mut send, &serde_json::json!({"type": "agent_ack", "ok": false, "error": "invalid api key"})).await?;
-                conn.close(quinn::VarInt::from_u32(0), b"auth failed");
+                reject_agent_connection(&conn, &mut send, "invalid api key").await?;
                 anyhow::bail!("agent auth failed from {remote_addr}");
             }
         }
@@ -521,11 +540,12 @@ async fn handle_agent_connection(
         // Bootstrap mode: no API keys configured. Only loopback callers may
         // act as superadmin; any other peer is refused until an admin key
         // exists (mirrors the HTTP auth middleware).
-        write_frame(&mut send, &serde_json::json!({"type": "agent_ack", "ok": false, "error": "bootstrap mode: server has no API keys — non-loopback clients are rejected until 'clum-mcp agent add' is run on the server host"})).await?;
-        conn.close(
-            quinn::VarInt::from_u32(0),
-            b"bootstrap mode: non-loopback rejected",
-        );
+        reject_agent_connection(
+            &conn,
+            &mut send,
+            "bootstrap mode: server has no API keys — non-loopback clients are rejected until 'clum-mcp agent add' is run on the server host",
+        )
+        .await?;
         anyhow::bail!("agent_connect rejected in bootstrap mode (no API keys) from {remote_addr}");
     } else {
         tracing::warn!(
@@ -541,11 +561,7 @@ async fn handle_agent_connection(
         .to_string();
 
     if host.is_empty() {
-        write_frame(
-            &mut send,
-            &serde_json::json!({"type": "agent_ack", "ok": false, "error": "missing host"}),
-        )
-        .await?;
+        reject_agent_connection(&conn, &mut send, "missing host").await?;
         anyhow::bail!("agent_connect without host from {remote_addr}");
     }
 
@@ -574,12 +590,7 @@ async fn handle_agent_connection(
     if authenticated {
         let Some(capabilities) = purpose_capabilities(purpose) else {
             let error = format!("unsupported relay purpose '{purpose}'");
-            write_frame(
-                &mut send,
-                &serde_json::json!({"type": "agent_ack", "ok": false, "error": error}),
-            )
-            .await?;
-            conn.close(quinn::VarInt::from_u32(0), b"forbidden");
+            reject_agent_connection(&conn, &mut send, &error).await?;
             anyhow::bail!("agent relay with unsupported purpose '{purpose}' from {remote_addr}");
         };
 
@@ -625,12 +636,7 @@ async fn handle_agent_connection(
                         capability.as_str()
                     )
                 };
-                write_frame(
-                    &mut send,
-                    &serde_json::json!({"type": "agent_ack", "ok": false, "error": error}),
-                )
-                .await?;
-                conn.close(quinn::VarInt::from_u32(0), b"forbidden");
+                reject_agent_connection(&conn, &mut send, &error).await?;
                 anyhow::bail!(
                     "agent relay denied: principal={agent_name} purpose={purpose} capability={} host={host} approval={} from {remote_addr}",
                     capability.as_str(),
@@ -659,7 +665,8 @@ async fn handle_agent_connection(
                 .with_context(|| format!("direct connect to {}:{} failed", host, addr))?;
         Some(direct_conn)
     } else {
-        write_frame(&mut send, &serde_json::json!({"type": "agent_ack", "ok": false, "error": format!("host '{host}' not found")})).await?;
+        let error = format!("host not found: {host}");
+        reject_agent_connection(&conn, &mut send, &error).await?;
         anyhow::bail!("agent requested unknown host '{host}' from {remote_addr}");
     };
 
@@ -921,6 +928,57 @@ mod tests {
             Some("host"),
             "a DB read failure must keep the previous in-memory tokens"
         );
+    }
+
+    #[tokio::test]
+    async fn reject_agent_connection_delivers_ack_before_closing() {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into());
+        let server_config =
+            quinn::ServerConfig::with_single_cert(vec![cert.cert.der().clone()], key).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.cert.der().clone()).unwrap();
+        let server =
+            quinn::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        client.set_default_client_config(
+            quinn::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap(),
+        );
+
+        let outgoing = client.connect(addr, "localhost").unwrap();
+        let incoming = server.accept().await.unwrap();
+        let server_conn = incoming.await.unwrap();
+        let client_conn = outgoing.await.unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let (mut send, _recv) = server_conn.accept_bi().await.unwrap();
+            reject_agent_connection(&server_conn, &mut send, "host not found: nope")
+                .await
+                .unwrap();
+            drop(server_conn);
+        });
+
+        let (mut client_send, mut recv) = client_conn.open_bi().await.unwrap();
+        // QUIC 流在写入首字节前不会通知对端；先写 agent_connect 请求让
+        // 服务端 accept_bi 返回，再读取拒绝 ack。
+        write_frame(
+            &mut client_send,
+            &serde_json::json!({"type": "agent_connect", "host": "nope"}),
+        )
+        .await
+        .unwrap();
+        let raw = read_frame(&mut recv).await.unwrap();
+        let ack: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(ack["type"], serde_json::json!("agent_ack"));
+        assert_eq!(ack["ok"], serde_json::json!(false));
+        assert_eq!(ack["error"], serde_json::json!("host not found: nope"));
+
+        client_conn.close(quinn::VarInt::from_u32(0), b"done");
+        tokio::time::timeout(std::time::Duration::from_secs(3), server_task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     /// A real SQLite file whose `bridges` table exists with an incompatible
