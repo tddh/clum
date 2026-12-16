@@ -6,7 +6,7 @@
 
 - `host` — 主机名，对应 `config/hosts.yaml` 中的 `name` 字段
 - `session_name` — 会话名（如 `s1`、`agent`）
-- `pane_id` — 窗格 ID（如 `%0`、`%4`）。大多数工具中可选，省略时自动探测 window 0 中编号最小的 pane。`close_pane`、`paste_buffer`、`respawn_pane` 必须显式指定。省略时响应会附带 `resolved_pane_id`（实际操作的 pane），自动探测时另有 `auto_resolved: true`。
+- `pane_id` — 窗格 ID（如 `%0`、`%4`）。大多数工具中可选，省略时自动探测会话首个存活窗口（优先 window 0）中编号最小的 pane。`close_pane`、`paste_buffer`、`respawn_pane` 必须显式指定。省略时响应会附带 `resolved_pane_id`（实际操作的 pane），自动探测时另有 `auto_resolved: true`。
 - `window_index` — 窗口索引，从 0 开始
 - `timeout_ms` — 超时毫秒数，默认 30000（`exec` / `batch_exec` / `wait_for_bytes` 为 600000）
 - 返回值统一为 JSON：`{"ok": true/false, ...}`
@@ -510,7 +510,7 @@
 | `session_name` | string | | default `clum` |
 | `direction` | string | | `horizontal` 或 `vertical`（当前无效，仅兼容保留） |
 
-**返回** `{"ok": true, "window_created": true, "window_index": N, "pane_id": "%X"}` —— `pane_id` 为新窗口初始 pane；后续调用必须**显式传该 pane_id**（自动探测只看 window 0）。pane 枚举失败时 `pane_id` 为 null 但窗口已创建，用 `list_window_panes(window_index=N)` 找回。
+**返回** `{"ok": true, "window_created": true, "window_index": N, "pane_id": "%X"}` —— `pane_id` 为新窗口初始 pane；后续调用必须**显式传该 pane_id**（自动探测只看首个存活窗口）。pane 枚举失败时 `pane_id` 为 null 但窗口已创建，用 `list_window_panes(window_index=N)` 找回。
 
 > **注意**：`split_window` 创建全新空 window，仅含默认 shell 的初始 pane。如需 pane 级别的左右/上下分屏，请用 `split_pane`。新窗口默认成为活动窗口（会切换人类 `term --mux` 视图；raw 直通不受影响）。
 
@@ -1182,7 +1182,7 @@ Send the same keystrokes to a single pane on multiple hosts concurrently. Fire-a
 | `hosts` | string[] | ✅ | 主机名列表 |
 | `keys` | string | ✅ | 按键序列（支持 `\n`、`\t`、`\x03`、`\xNN` 等转义） |
 | `session_name` | string | | 会话名（默认 `clum`） |
-| `pane_id` | string | | Pane ID（省略时自动探测 window 0 中编号最小的 pane） |
+| `pane_id` | string | | Pane ID（省略时自动探测会话首个存活窗口（优先 window 0）中编号最小的 pane） |
 | `concurrency` | integer | | 最大并发连接数（默认 5，0=不限制） |
 | `sensitive` | boolean | | 标记输入为敏感内容，审计 detail 脱敏为 `[REDACTED:N bytes]` |
 

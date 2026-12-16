@@ -22,11 +22,11 @@ pub fn instructions() -> String {
 8. Package managers (`apt-get`, `yum`, `dnf`) may display ncurses dialogs (kernel upgrade notices, config file conflicts, restart prompts) that block `exec` even with `-y`. Always prefix with `DEBIAN_FRONTEND=noninteractive` (Debian/Ubuntu) or equivalent. If blocked by a dialog, `capture_pane` to see it, `send_keys` to dismiss, then `wait_for_text` for the prompt.\n\n\
 ## Basic Workflow\n\
 `host_list` → `session_create host=<h> session_name=\"clum\"` (idempotent) → `exec`/`send_keys` → `capture_pane`/`wait_for_text`.\n\
-- `pane_id` is optional for most tools. If omitted, the server auto-detects the first pane in window 0. The response includes `resolved_pane_id` and `auto_resolved: true` when auto-detected.\n\
+- `pane_id` is optional for most tools. If omitted, the server auto-detects the lowest-numbered pane in the session's first live window (window 0 when it has panes, otherwise the lowest live window index). The response includes `resolved_pane_id` and `auto_resolved: true` when auto-detected.\n\
 - Destructive tools (`close_pane`, `paste_buffer`, `respawn_pane`) still require explicit `pane_id`.\n\
 - `exec` supports `clear_screen: true` and `timeout_ms` for long commands.\n\
 - After closing a pane: `respawn_pane` to restart the shell.\n\
-- Independent task, or default pane busy (exec REFUSED_STATE)? Open a temporary window with `split_window` (returns window_index + pane_id) and pass that pane_id explicitly — auto-detect only looks at window 0. Do NOT split window 0 for every task: panes shrink and dead panes pile up. Keep temporary windows by default; `close_window` only when the user asks to clean up.\n\
+- Independent task, or default pane busy (exec REFUSED_STATE)? Open a temporary window with `split_window` (returns window_index + pane_id) and pass that pane_id explicitly — auto-detect only targets the first live window. Do NOT split window 0 for every task: panes shrink and dead panes pile up. Keep temporary windows by default; `close_window` only when the user asks to clean up.\n\
 - `cmd_escape` for direct rmux CLI access (advanced).\n\n\
 ## Audit\n\
 - `audit_query` — query the **Server-side** centralized audit log (all MCP tool calls: who, when, which host, what action, success/failure). Use this to review operation history.\n\
@@ -256,7 +256,7 @@ pub fn tools_definition() -> Value {
             },
             {
                 "name": "split_window",
-                "description": "Create a new empty window in a session (like a browser tab), containing a single pane with the default shell.\n\nPREFERRED for independent tasks or when the default pane is busy (exec REFUSED_STATE, long-running job): a temporary window is full-size and never shrinks the shared panes in window 0. Returns window_index + pane_id — pass that pane_id explicitly to later calls (auto-detect only looks at window 0).\n\nKeep the window when done (it harms nothing); close_window only when the user asks to clean up. Do NOT use to split an existing pane — use split_pane for genuine side-by-side work. The direction parameter is currently ignored.",
+                "description": "Create a new empty window in a session (like a browser tab), containing a single pane with the default shell.\n\nPREFERRED for independent tasks or when the default pane is busy (exec REFUSED_STATE, long-running job): a temporary window is full-size and never shrinks the shared panes in window 0. Returns window_index + pane_id — pass that pane_id explicitly to later calls (auto-detect only targets the first live window).\n\nKeep the window when done (it harms nothing); close_window only when the user asks to clean up. Do NOT use to split an existing pane — use split_pane for genuine side-by-side work. The direction parameter is currently ignored.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -568,7 +568,7 @@ pub fn tools_definition() -> Value {
                     "properties": {
                         "host": { "type": "string", "description": "Hostname, e.g. tf01" },
                         "session_name": { "type": "string", "description": "Session name, e.g. clum (default: clum)", "default": "clum" },
-                        "pane_id": { "type": "string", "description": "Pane ID to check, e.g. %0. If omitted, auto-detects the lowest-numbered pane in window 0 and checks that (useful for verifying a session has any usable pane)." }
+                        "pane_id": { "type": "string", "description": "Pane ID to check, e.g. %0. If omitted, auto-detects the lowest-numbered pane in the session's first live window and checks that (useful for verifying a session has any usable pane)." }
                     },
                     "required": ["host"]
                 }

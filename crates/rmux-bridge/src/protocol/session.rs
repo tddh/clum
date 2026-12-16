@@ -40,29 +40,65 @@ impl ProtocolProxy {
         let mut ensure = EnsureSession::named(session_name.clone())
             .policy(EnsureSessionPolicy::CreateOrReuse)
             .detached(detached);
-        if let Some(dir) = working_dir {
+        if let Some(dir) = working_dir.clone() {
             ensure = ensure.working_directory(dir);
         }
         let ensure = ensure.process(ProcessSpec {
-            environment: Some(env_vars),
-            process_command: Some(ProcessCommandSpec::Shell(login_cmd)),
+            environment: Some(env_vars.clone()),
+            process_command: Some(ProcessCommandSpec::Shell(login_cmd.clone())),
             ..Default::default()
         });
 
         match self.rmux.ensure_session(ensure).await {
             Ok(session) => {
-                let pane = session.pane(0, 0);
-                match pane.id().await {
-                    Ok(Some(pane_id)) => {
-                        json!({
-                            "ok": true,
-                            "session_name": name,
-                            "pane_id": pane_id.to_string(),
-                            "window_count": 1,
-                        })
+                // CreateOrReuse 复用的会话可能没有 window 0（窗口退出后索引不回填），
+                // 不能只看 pane(0, 0)；跨窗口取最小的存活 pane。
+                let mut existing = match self.rmux.find_panes().session(name).running().all().await
+                {
+                    Ok(panes) => panes,
+                    Err(e) => {
+                        return json!({"ok": false, "error": e.to_string()});
                     }
-                    Ok(None) => json!({"ok": false, "error": "pane has no id"}),
-                    Err(e) => json!({"ok": false, "error": e.to_string()}),
+                };
+                existing.sort_by_key(|p| (p.window_index, p.pane_index));
+                let pane_id = match existing.into_iter().next() {
+                    Some(p) => Some(p.pane_id.to_string()),
+                    None => {
+                        // 会话里没有任何存活 pane：补建一个窗口，否则重连会一直报
+                        // "pane has no id"。
+                        let mut builder = session
+                            .new_window_with()
+                            .shell(login_cmd)
+                            .detached(detached);
+                        for env in &env_vars {
+                            if let Some((key, value)) = env.split_once('=') {
+                                builder = builder.env(key, value);
+                            }
+                        }
+                        if let Some(dir) = working_dir {
+                            builder = builder.cwd(dir);
+                        }
+                        match builder.await {
+                            Ok(window) => match window.panes().await {
+                                Ok(panes) => panes.first().map(|p| p.id.to_string()),
+                                Err(e) => {
+                                    return json!({"ok": false, "error": e.to_string()});
+                                }
+                            },
+                            Err(e) => {
+                                return json!({"ok": false, "error": e.to_string()});
+                            }
+                        }
+                    }
+                };
+                match pane_id {
+                    Some(pane_id) => json!({
+                        "ok": true,
+                        "session_name": name,
+                        "pane_id": pane_id.to_string(),
+                        "window_count": 1,
+                    }),
+                    None => json!({"ok": false, "error": "pane has no id"}),
                 }
             }
             Err(e) => json!({"ok": false, "error": e.to_string()}),

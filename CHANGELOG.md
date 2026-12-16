@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Removed
+- **`clum-cli term` 内置 opencode AI 面板**：`Ctrl+G` 面板、`@analyze`/`@clear`、`opencode serve` 进程生命周期与 `--opencode-dir` 参数整体移除；删除 `crates/clum-cli/src/ai/` 与 `tui/ai_panel.rs`，移除 `opencode-client-sdk`（及随之无用的 `futures`）依赖。AI 远程运维改由外部 MCP 客户端接入 clum-mcp；`term` 的 `Ctrl+G`/`Ctrl+L` 恢复透传远端。
+
+### Fixed
+- **会话 window 0 退出后重连/自动解析失败**：`clum` 会话在 window 0 的 shell 退出后仍保留 window 1/2，旧 `new_session` 只检查 `pane(0,0)` 报 `pane has no id`，CLI/MCP 自动解析也固定查询 window 0。现 `new_session` 跨窗口取最小存活 pane，仅无可存活 pane 才补窗口；bridge `list_window_panes` 省略 `window_index` 时优先 window 0、缺失则回退最小存活窗口；CLI/MCP 自动探测不再传 `window_index: 0`；raw 模式 `ProcessExited` 日志补 session、会话时长与距上次输出毫秒。
+
 ### Changed
 - **rmcp 3.10.0 → 3.12.1、parking_lot 0.12.5 → 0.13.0**：本地直接升版替代 Dependabot PR #8/#10 的整组更新（rmux-sdk 0.11 仍挂账单独适配）。全量 check/clippy/fmt/test 607 通过、cargo audit 无漏洞。
 - **axum-server 0.7.3 → 0.9.2**（替代 Dependabot PR #9）：features 改 `tls-rustls-ring` 显式选 ring provider；0.9 的 `from_tcp` 改返 `io::Result<Server>`，测试调用点补 `.unwrap()`（唯一代码适配）。`bind_rustls`/`RustlsConfig::from_pem_file` 签名不变。musl 交叉编译、全量 607 测试通过。行为变化：0.9 起 tls-rustls 恢复 TLS 1.2。

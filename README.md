@@ -56,7 +56,7 @@ AI (via MCP)
 - **Incident response**: AI or human jumps into a live session, reads system state, diagnoses root cause, and executes repairs — all within the same persistent terminal
 - **Ad-hoc operations**: Quick one-off commands across multiple hosts (`batch_exec`), file transfers, port forwarding — no Playbook needed
 - **Interactive debugging**: Persistent sessions for builds, long-running task monitoring, or interactive troubleshooting via both MCP (AI) and CLI PTY passthrough (human)
-- **Remote development**: `clum-cli term devbox` — work on a remote machine with your familiar terminal environment, with AI assistance one keystroke away (Ctrl+G)
+- **Remote development**: `clum-cli term devbox` — work on a remote machine with your familiar terminal environment
 - **Compliance auditing**: Full-chain audit trail covering both AI and human operations on every host, queryable via `clum-mcp audit query`
 
 ## Architecture
@@ -74,7 +74,7 @@ graph LR
 ```
 
 - **clum-mcp (Central Server)** — Central MCP Server: HTTP :9788 for AI clients (MCP protocol) + QUIC :9788 for Bridge registration and CLI data plane. Provides 68 tools, centralized audit, API Key auth, and static file serving.
-- **clum-cli** — CLI for humans: PTY passthrough (`term`), file transfer (`push`/`pull` — files or directories, chunked streaming with SHA-256; `push` supports `--exclude` globs for directories), port forwarding (`forward` — auto-reconnects on network loss, `--give-up-after`), session listing (`list`), recording playback (`replay`). Built-in AI chat panel (Ctrl+G). Congestion control default `auto`: BBR on private targets, CUBIC on public targets (loss-adaptive, avoids disconnects at full bandwidth); override with `--cc bbr|cubic|auto` (or `CLUM_CC` env var).
+- **clum-cli** — CLI for humans: PTY passthrough (`term`), file transfer (`push`/`pull` — files or directories, chunked streaming with SHA-256; `push` supports `--exclude` globs for directories), port forwarding (`forward` — auto-reconnects on network loss, `--give-up-after`), session listing (`list`), recording playback (`replay`). Congestion control default `auto`: BBR on private targets, CUBIC on public targets (loss-adaptive, avoids disconnects at full bandwidth); override with `--cc bbr|cubic|auto` (or `CLUM_CC` env var).
 - **rmux-bridge** — Agent deployed on each Linux host. Reverse-connects to the Central Server, handles tool execution, file I/O, PTY sessions, and recording push.
 - **RMUX daemon** — Terminal multiplexer on each Linux host (rmux-based).
 
@@ -99,7 +99,7 @@ graph LR
 
 | Feature | Description |
 |---------|-------------|
-| **Interactive terminal** | `clum-cli term` — **transparent raw pane passthrough by default** (no rmux UI layer, ssh-like); `--mux` opts into the full `rmux attach-session` UI (status bar + Ctrl+B prefix). Auto-creates the session if it doesn't exist. Built-in AI chat panel (Ctrl+G) with real-time SSE streaming; supports vim/htop/TUI |
+| **Interactive terminal** | `clum-cli term` — **transparent raw pane passthrough by default** (no rmux UI layer, ssh-like); `--mux` opts into the full `rmux attach-session` UI (status bar + Ctrl+B prefix). Auto-creates the session if it doesn't exist. Supports vim/htop/TUI |
 | **Session management** | Create/destroy/list sessions, multi-pane splits, window layouts |
 | **Command execution** | `exec` one-shot execution (sentinel detection + exit code, full scrollback capture for large outputs, auto-reconnect on connection drop), interactive programs via send_keys + capture_pane |
 | **Output waiting** | `wait_for_text` for terminal text, `wait_exit` for process exit, `wait_stable` for output quiescence, `wait_for_bytes` for raw byte sequences |
@@ -110,29 +110,6 @@ graph LR
 | **Terminal state awareness** | `capture_pane`, `exec`, `wait_for_text`, `wait_stable`, `pane_info` return `terminal_state` (ready/running/editor/pager/password/confirm/repl/unknown) and cursor position, so AI agents know what the terminal is currently doing |
 | **Exec safety check** | `exec` refuses execution when terminal is not in `ready` state (e.g., inside vim, less, password prompt), returning `refused: true` with actionable guidance to prevent command injection; state-detection failures also refuse (fail-closed) |
 | **Command rule engine** | **`permissive` (default) / `strict`** policy before execution (`clum-command-kb`). Quote-aware normalization splits `&&`/`;`/`\|`/redirects/command-substitution and strips `sudo`/`env`/`timeout` wrappers; compound commands take the **strictest** verdict. In permissive mode anything not matching an explicit `deny` runs; the destructive list lives in `config/command-rules.toml` (rm critical paths, dd block devices, mkfs/partitioning, shutdown, firewall flush, kill init, interpreter/xargs wrappers). **No human approval channel.** Policy keys on tool × program × argv regex × **host group** × **caller group**. The 1,607-entry knowledge base is retained as legacy reference (it no longer affects permissive verdicts); its `read_only` marks still serve `command:read` |
-
-### AI Chat Panel Keybindings
-
-Inside the AI panel (activated via `Ctrl+G`):
-
-| Key | Action |
-|-----|--------|
-| `Ctrl+G` / `Esc` | Close AI panel, return to terminal |
-| `Ctrl+C` | Stop current AI generation (stay in panel) |
-| `Enter` | Send message |
-| `Backspace` | Delete last character |
-| `↑` / `PageUp` | Scroll message history up (older messages, exits follow mode) |
-| `↓` / `PageDown` | Scroll message history down (scrolling to the bottom resumes follow mode) |
-| `Mouse Scroll` | Scroll message history |
-
-The message view auto-scrolls to the latest output (follow mode) while the AI streams; scrolling up pauses it for reviewing history, and scrolling back to the bottom resumes it. While waiting for a response, an animated spinner with elapsed seconds is shown.
-
-| Command | Action |
-|---------|--------|
-| `@analyze` | Analyze current terminal content |
-| `@clear` | Clear conversation history |
-
-The AI panel starts an `opencode serve` process on first use (port 14096). It persists across panel open/close cycles and is cleaned up when the CLI exits. Use `--opencode-dir <path>` to control the working directory (default: current directory).
 
 PTY passthrough mode forwards raw terminal bytes — mouse events work when the remote application enables mouse mode (e.g., vim, htop).
 

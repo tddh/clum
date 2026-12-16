@@ -1,4 +1,3 @@
-mod ai;
 mod forward;
 mod protocol;
 mod replay;
@@ -70,7 +69,7 @@ struct Cli {
 enum Commands {
     /// Open an interactive terminal on a remote rmux session.
     ///
-    /// PTY passthrough with built-in AI chat panel (Ctrl+G).
+    /// PTY passthrough with auto-reconnect.
     ///
     /// Examples:
     ///   clum-cli term prod-web-01
@@ -95,9 +94,6 @@ enum Commands {
         /// prefix) instead of the default transparent raw pane stream.
         #[arg(long)]
         mux: bool,
-
-        #[arg(long, default_value = ".")]
-        opencode_dir: String,
     },
 
     List {
@@ -233,14 +229,13 @@ async fn main() -> anyhow::Result<()> {
     let hosts_file = cli.hosts_file.clone();
     let cc = cli.cc;
 
-    let result = match cli.command {
+    match cli.command {
         Commands::Term {
             host,
             session,
             pane,
             watch,
             mux,
-            opencode_dir,
         } => {
             if let Some(server_addr) = &cli.server_addr {
                 // session 不存在时自动创建，避免 term 报错退出
@@ -269,14 +264,13 @@ async fn main() -> anyhow::Result<()> {
                         .await?
                     }
                 };
-                crate::tui::run_connect_with_ai(
+                crate::tui::run_connect(
                     None,
                     cli.ca_cert.as_deref(),
                     &session,
                     &pane,
                     watch,
                     mux,
-                    &opencode_dir,
                     Some((server_addr.clone(), host.clone())),
                     cli.api_key.as_deref(),
                     cc,
@@ -293,14 +287,13 @@ async fn main() -> anyhow::Result<()> {
                             .await?
                     }
                 };
-                crate::tui::run_connect_with_ai(
+                crate::tui::run_connect(
                     Some(&config),
                     cli.ca_cert.as_deref(),
                     &session,
                     &pane,
                     watch,
                     mux,
-                    &opencode_dir,
                     None,
                     None,
                     cc,
@@ -467,7 +460,5 @@ async fn main() -> anyhow::Result<()> {
             )
             .await
         }
-    };
-    crate::ai::kill_serve().await;
-    result
+    }
 }

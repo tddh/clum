@@ -56,7 +56,7 @@ AI（通过 MCP）
 - **故障排查**：AI 或人类进入一个活跃会话，读取系统状态、诊断根因、执行修复 —— 全部在一个持久化终端内完成
 - **临时运维**：跨多台主机快速执行一次性命令（`batch_exec`）、文件传输、端口转发 —— 无需写 Playbook
 - **交互式排错**：编译、长任务监控、交互式调试等需要持久会话的场景 —— 支持 MCP（AI）和 CLI PTY 透传（人类）两种方式
-- **远程开发**：`clum-cli term devbox` —— 在自己熟悉的终端环境里操作远程机器，按 `Ctrl+G` 随时唤起 AI 辅助
+- **远程开发**：`clum-cli term devbox` —— 在自己熟悉的终端环境里操作远程机器
 - **合规审计**：覆盖 AI 和人类在每台主机上的所有操作，全链路可追溯，通过 `clum-mcp audit query` 查询
 
 ## 架构
@@ -74,7 +74,7 @@ graph LR
 ```
 
 - **clum-mcp（Central Server）** — 中央 MCP Server：HTTP :9788 面向 AI 客户端（MCP 协议）+ QUIC :9788 面向 Bridge 注册和 CLI 数据平面。提供 68 个工具、集中审计、API Key 认证、静态文件服务。
-- **clum-cli** — 命令行工具：PTY 透传（`term`）、文件传输（`push`/`pull`，支持文件与目录、分块流式传输 + SHA-256 校验；`push` 支持目录 `--exclude` 过滤）、端口转发（`forward`，断网自动重连，`--give-up-after` 控制放弃时限）、会话列表（`list`）、录制回放（`replay`）。内置 AI 对话面板（Ctrl+G）。拥塞控制默认 `auto`：内网目标→BBR，公网目标→CUBIC（丢包退避，避免带宽打满断连）；可用 `--cc bbr|cubic|auto`（或 `CLUM_CC` 环境变量）显式覆盖。
+- **clum-cli** — 命令行工具：PTY 透传（`term`）、文件传输（`push`/`pull`，支持文件与目录、分块流式传输 + SHA-256 校验；`push` 支持目录 `--exclude` 过滤）、端口转发（`forward`，断网自动重连，`--give-up-after` 控制放弃时限）、会话列表（`list`）、录制回放（`replay`）。拥塞控制默认 `auto`：内网目标→BBR，公网目标→CUBIC（丢包退避，避免带宽打满断连）；可用 `--cc bbr|cubic|auto`（或 `CLUM_CC` 环境变量）显式覆盖。
 - **rmux-bridge** — 部署在每台 Linux 主机的 Agent。主动连接 Central Server 注册，处理工具执行、文件 I/O、PTY 会话、录制推送。
 - **RMUX daemon** — 每台 Linux 主机上的终端多路复用器（基于 rmux）。
 
@@ -99,7 +99,7 @@ graph LR
 
 | 能力          | 说明                                                                         |
 | ----------- | -------------------------------------------------------------------------- |
-| **交互式终端直连** | `clum-cli term` 默认 **raw 透明直通**（无 rmux UI 层，交互行为对齐 ssh）；`--mux` 切换到完整 `rmux attach-session` UI（状态栏 + Ctrl+B 前缀）。会话不存在时自动创建。内置 AI 对话面板（Ctrl+G），SSE 实时流式输出，支持 vim/htop 等 TUI 程序 |
+| **交互式终端直连** | `clum-cli term` 默认 **raw 透明直通**（无 rmux UI 层，交互行为对齐 ssh）；`--mux` 切换到完整 `rmux attach-session` UI（状态栏 + Ctrl+B 前缀）。会话不存在时自动创建。支持 vim/htop 等 TUI 程序 |
 | **交互式会话管理** | 创建/销毁/列举会话，多窗格分屏，窗口布局                                                      |
 | **命令执行**    | `exec` 一站式执行（sentinel 检测 + exit code 提取，scrollback 全量捕获大输出，断连自动重连恢复），支持交互式程序（send_keys + capture_pane） |
 | **输出等待**    | `wait_for_text` 等待终端出现指定文本，`wait_exit` 等待进程退出，`wait_stable` 等待输出稳定，`wait_for_bytes` 等待原始字节序列 |
@@ -110,29 +110,6 @@ graph LR
 | **终端状态感知**  | `capture_pane`、`exec`、`wait_for_text`、`wait_stable`、`pane_info` 返回 `terminal_state`（ready/running/editor/pager/password/confirm/repl/unknown）和光标位置，让 AI Agent 理解终端当前状态 |
 | **exec 安全检查** | `exec` 在终端非 `ready` 状态时拒绝执行（如在 vim、less、密码提示中），状态检测不可用（连接错误或旧版 bridge）时同样拒绝（fail-closed），返回 `refused: true` 并给出操作建议，防止命令注入到非 shell 上下文 |
 | **命令规则引擎** | 执行前按 **`permissive`（默认）/ `strict`** 两种策略裁决（`clum-command-kb`）。quote-aware 归一化切分 `&&`/`;`/`\|`/重定向/命令替换，并剥离 `sudo`/`env`/`timeout` 等包装器；复合命令取**最严**。permissive 下未命中显式 `deny` 即执行；破坏性清单在 `config/command-rules.toml`（rm 关键路径、dd 块设备、mkfs/分区、关机、清防火墙、杀 init、解释器/xargs 包装）。**无人工审批通道**；策略维度为 工具 × 程序 × argv 正则 × **主机组** × **调用者组**。1,607 条知识库保留为 legacy 参考（permissive 下不影响裁决），`read_only` 标注继续服务 `command:read` |
-
-### AI 对话面板快捷键
-
-在 AI 面板中（通过 `Ctrl+G` 激活）：
-
-| 按键 | 操作 |
-|------|------|
-| `Ctrl+G` / `Esc` | 关闭 AI 面板，返回终端 |
-| `Ctrl+C` | 停止当前 AI 生成（不退出面板） |
-| `Enter` | 发送消息 |
-| `Backspace` | 删除上一个字符 |
-| `↑` / `PageUp` | 向上滚动消息历史（退出贴底跟随，进入回看模式） |
-| `↓` / `PageDown` | 向下滚动消息历史（滚回底部自动恢复跟随） |
-| `鼠标滚轮` | 滚动消息历史 |
-
-AI 流式输出时视图自动贴底跟随最新消息；向上滚动进入回看模式，滚回底部恢复跟随。等待响应期间显示旋转动画和已等待秒数。
-
-| 命令 | 操作 |
-|------|------|
-| `@analyze` | 分析当前终端内容 |
-| `@clear` | 清空对话历史 |
-
-AI 面板首次提问时自动启动 `opencode serve` 进程（端口 14096），面板关闭/重开不杀进程，CLI 退出时自动清理。可通过 `--opencode-dir <path>` 指定工作目录（默认当前目录）。
 
 PTY 透传模式直接转发原始终端字节——当远端应用启用鼠标模式时（如 vim、htop），鼠标事件自然透传生效。
 

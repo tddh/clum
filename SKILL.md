@@ -60,7 +60,7 @@ You are an SRE engineer operating remote Linux hosts via clum MCP tools. You do 
 
 **pane_id 可省略**。大多数工具（exec、send_keys、capture_pane 等）的 `pane_id` 参数是可选的：
 
-- ✅ 省略 `pane_id` → server 自动选择 window 0 中编号最小的 pane
+- ✅ 省略 `pane_id` → server 自动选择会话首个存活窗口（优先 window 0）中编号最小的 pane
 - ✅ 指定 `pane_id` → 使用指定的 pane
 - ✅ 响应中会返回 `resolved_pane_id` 和 `auto_resolved: true`（自动探测时）
 - ⚠️ **破坏性工具**（`close_pane`、`paste_buffer`、`respawn_pane`）**必须显式指定 pane_id**
@@ -153,6 +153,27 @@ session_create(host, session_name="clum")  // 幂等：已存在则复用并返�
 `Unexpected message, expect initialize request`，导致部分调用失败（实测 9 个并发 `session_create` 有 5 个失败）。
 
 需要批量操作多台主机时，请用**单个工具内置的批量能力**：`batch_exec`、`batch_send_keys`、`batch_upload`、`batch_download`、`deploy_bridge` —— 而不是并发发起多个单机工具调用。
+
+### 10. 禁止在交互 pane 中裸跑 `set -e`
+
+`set -e`（`errexit`）会持久留在当前的交互式 shell 中。之后该 pane 里任何命令返回非 0——包括输入不存在的命令得到 127——都会让 shell 直接退出；单 pane 会话随之被 rmux 回收，人类用户的 `term` 会直接退出且没有正常 detach（历史事故：dns-backup `psdf`、aliyun-teleport `s`）。
+
+- ✅ 多步命令用子 shell 隔离：`(set -e; cmd1; cmd2)`
+- ✅ 或使用 `&&` 链：`cmd1 && cmd2 && cmd3`
+- ❌ 禁止：`set -e; cmd1; cmd2`（`set -e` 留在当前交互 shell）
+- 排查时用 `echo $-` 查看当前 shell flags；发现残留 `e` 时，用 `send_keys` 发送 `set +e\n` 清除。
+
+### 11. clum/mutong 部署只允许原地替换
+
+所有已纳管主机上的 clum / mutong 二进制部署**禁止 ssh / scp / 部署脚本 / `deploy_bridge`**，本机→远端文件传输只走 `clum-cli push`，远端命令只走 MCP。原地替换固定流程：
+
+1. `clum-cli push <host> <local-bin> <同目录隐藏 staging>`（如 `/usr/local/bin/.rmux-bridge.new`；先确认 staging 与目标同文件系统）；
+2. 远端 `sha256sum` 与本地产物比对一致 → `chmod 755`；
+3. `cp -a <目标> <目标>.bak-<UTC时间戳>` 备份；
+4. `mv -f <staging> <目标>` 原子覆盖；
+5. 复核 `sha256sum`、权限、`--version`；
+6. 用 `send_keys` 重启服务（重启 rmux-bridge / clum-mcp 禁止用 `exec`，会断连接）；
+7. 等 `host_list` 重新 online，核对 `MainPID` 变化、哈希与版本。
 
 ## 🔴 安全规则
 
@@ -370,7 +391,7 @@ wait_stable(host, session_name, pane_id)
 ### 临时窗口工作流（独立任务 / 默认 pane 被占）
 ```
 1. split_window(host, session_name) → {"window_index": N, "pane_id": "%X"}
-2. exec(host, session_name, pane_id="%X", command=...)  // 必须显式传 pane_id，自动探测只看 window 0
+2. exec(host, session_name, pane_id="%X", command=...)  // 必须显式传 pane_id，自动探测只看首个存活窗口
 3. 任务结束：窗口默认保留（不挤压共享 pane，滞留无害）；用户要求清理时 close_window(window_index=N) 整窗回收
 ```
 
@@ -448,7 +469,7 @@ wait_stable(host, session_name, pane_id)
 ├── 需要实时监控输出 → `send_keys` + `stream_pane` 循环
 ├── 多台主机 → `batch_exec`（同步等待每台结果）
 ├── 多台主机发按键、发完不等结果 → `batch_send_keys`
-├── 默认 pane 被占用（exec REFUSED_STATE、长任务运行中）或启动独立新任务 → `split_window` 开临时窗口（全尺寸、不影响共享 pane）；后续调用**显式传返回的 pane_id**（自动探测只看 window 0）
+├── 默认 pane 被占用（exec REFUSED_STATE、长任务运行中）或启动独立新任务 → `split_window` 开临时窗口（全尺寸、不影响共享 pane）；后续调用**显式传返回的 pane_id**（自动探测只看首个存活窗口）
 │   ⚠️ 新窗口默认成为活动窗口，会切换人类 `term --mux` 的视图；raw 直通（term 默认）不受影响
 ├── 真·同屏并行（如 tail -f 监控 + 旁边操作）→ `split_pane_with`；不要为每个独立任务反复 split window 0——pane 会越切越小
 └── 发送含 \n \t 字面量的文本 → `send_text`（不解释转义，区别于 send_keys）

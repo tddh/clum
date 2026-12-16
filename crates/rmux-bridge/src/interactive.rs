@@ -1358,7 +1358,13 @@ async fn run_raw_pane_bridge(
                         last_output_ms = unix_ms_now();
                     }
                     Ok(Ok(Some(PaneRecoveryEvent::Lifecycle(l)))) => {
-                        tracing::info!(pane = %pane_id, "raw mode: lifecycle {l:?}");
+                        tracing::info!(
+                            session = %session_name,
+                            pane = %pane_id,
+                            since_start_ms = attach_time.elapsed().as_millis() as u64,
+                            since_output_ms = unix_ms_now().saturating_sub(last_output_ms),
+                            "raw mode: lifecycle {l:?}"
+                        );
                         break;
                     }
                     Ok(Ok(Some(PaneRecoveryEvent::End(reason)))) => {

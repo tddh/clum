@@ -423,7 +423,7 @@ where
             }
             "list_window_panes" => {
                 let sn = request["session_name"].as_str().unwrap_or("");
-                let idx = request["window_index"].as_u64().unwrap_or(0) as u32;
+                let idx = request["window_index"].as_u64().map(|v| v as u32);
                 protocol_proxy.handle_list_window_panes(sn, idx).await
             }
             "resize_window" => {

@@ -257,7 +257,7 @@ impl ProtocolProxy {
     pub async fn handle_list_window_panes(
         &self,
         session_name: &str,
-        window_index: u32,
+        window_index: Option<u32>,
     ) -> serde_json::Value {
         let sn = match SessionName::new(session_name) {
             Ok(s) => s,
@@ -266,6 +266,30 @@ impl ProtocolProxy {
         let session = match self.rmux.session(sn).await {
             Ok(s) => s,
             Err(e) => return json!({"ok": false, "error": e.to_string()}),
+        };
+        let window_index = match window_index {
+            Some(idx) => idx,
+            None => {
+                // 自动解析：优先 window 0（保持原语义）；window 0 已退出时
+                // 跨窗口取最小存活窗口，避免会话因缺 window 0 永久不可用。
+                match session.window(0).panes().await {
+                    Ok(panes) if !panes.is_empty() => 0,
+                    _ => match self
+                        .rmux
+                        .find_panes()
+                        .session(session_name)
+                        .running()
+                        .all()
+                        .await
+                    {
+                        Ok(panes) => match panes.iter().map(|p| p.window_index).min() {
+                            Some(idx) => idx,
+                            None => return json!({"ok": true, "panes": []}),
+                        },
+                        Err(e) => return json!({"ok": false, "error": e.to_string()}),
+                    },
+                }
+            }
         };
         let window = session.window(window_index);
         match window.panes().await {

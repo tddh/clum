@@ -93,7 +93,8 @@ pub(crate) async fn collect_batch_results(
     (results_map, success, failed)
 }
 
-/// 解析 pane_id：如果调用方提供了就直接用，否则自动探测 window 0 中编号最小的 pane。
+/// 解析 pane_id：如果调用方提供了就直接用，否则自动探测会话首个存活窗口
+/// （优先 window 0，缺失时取最小存活窗口）中编号最小的 pane。
 ///
 /// 返回 `(pane_id, auto_resolved)`，`auto_resolved = true` 表示是自动探测的。
 ///
@@ -107,13 +108,13 @@ pub(crate) async fn resolve_pane_id(
     if let Some(id) = provided {
         return Ok((id.to_string(), false));
     }
-    // 复用当前 QUIC 连接查询 pane 列表，零额外建连开销
+    // 复用当前 QUIC 连接查询 pane 列表，零额外建连开销。
+    // 不传 window_index：由 bridge 自动选择 window 0（存活时）或最小存活窗口。
     send_json_frame(
         stream,
         &json!({
             "type": "list_window_panes",
-            "session_name": session_name,
-            "window_index": 0
+            "session_name": session_name
         }),
     )
     .await?;
@@ -134,7 +135,7 @@ pub(crate) async fn resolve_pane_id(
         .filter_map(|p| p["pane_id"].as_str())
         .filter_map(|id| id.trim_start_matches('%').parse::<u32>().ok())
         .min()
-        .context("no valid pane_id found in session window 0")?;
+        .context("no valid pane_id found in session")?;
     Ok((format!("%{}", min), true))
 }
 

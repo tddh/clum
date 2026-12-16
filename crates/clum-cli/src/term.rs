@@ -99,7 +99,7 @@ pub async fn find_lowest_pane(
     lowest_pane_on_conn(&conn, session_name).await
 }
 
-/// Central Server 模式下通过 server 中转解析 window 0 的最小 pane_id。
+/// Central Server 模式下通过 server 中转解析会话首个存活窗口的最小 pane_id。
 /// 与直连版共享 pane 解析逻辑，避免 term 硬编码 %0 在 pane 编号非 0 时
 /// 报 "pane %0 was not found"（例如 %0 曾被 exit 关闭、重建后编号递增）。
 pub async fn find_lowest_pane_via_server(
@@ -129,17 +129,7 @@ pub async fn ensure_session_via_server(
     let (mut send, mut recv) = conn.open_bi().await?;
     send.write_all(&[0x01]).await?;
 
-    let has = serde_json::json!({
-        "type": "has_session",
-        "name": session_name,
-    });
-    crate::protocol::send_json_frame(&mut send, &has).await?;
-    let resp = crate::protocol::recv_json_frame(&mut recv).await?;
-    let exists = resp.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-    if exists {
-        return Ok(());
-    }
-
+    // new_session 走 CreateOrReuse 语义，已存在则复用，无需先探测
     let create = serde_json::json!({
         "type": "new_session",
         "name": session_name,
@@ -173,14 +163,7 @@ pub async fn ensure_session(
     let (mut send, mut recv) = conn.open_bi().await?;
     send.write_all(&[0x01]).await?;
 
-    let has = serde_json::json!({ "type": "has_session", "name": session_name });
-    crate::protocol::send_json_frame(&mut send, &has).await?;
-    let resp = crate::protocol::recv_json_frame(&mut recv).await?;
-    let exists = resp.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-    if exists {
-        return Ok(());
-    }
-
+    // new_session 走 CreateOrReuse 语义，已存在则复用，无需先探测
     let create =
         serde_json::json!({ "type": "new_session", "name": session_name, "detached": true });
     crate::protocol::send_json_frame(&mut send, &create).await?;
@@ -196,10 +179,10 @@ async fn lowest_pane_on_conn(conn: &quinn::Connection, session_name: &str) -> Re
     let (mut send, mut recv) = conn.open_bi().await?;
     send.write_all(&[0x01]).await?;
 
+    // 不传 window_index：由 bridge 自动选择 window 0（存活时）或最小存活窗口
     let request = serde_json::json!({
         "type": "list_window_panes",
         "session_name": session_name,
-        "window_index": 0,
     });
     crate::protocol::send_json_frame(&mut send, &request).await?;
     let response = crate::protocol::recv_json_frame(&mut recv).await?;
