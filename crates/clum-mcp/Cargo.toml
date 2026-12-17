@@ -40,4 +40,4 @@ axum-server = { version = "0.9", features = ["tls-rustls-ring"] }
 [dev-dependencies]
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
-rcgen = "0.13"
+rcgen = "0.14"
