@@ -284,6 +284,11 @@ pub struct PolicySnapshot {
     /// Principals that have been materialised. A name absent here still falls
     /// back to the legacy group rules — but only for [`PrincipalKind::ApiKey`].
     pub known_principals: HashSet<String>,
+    /// Principal name → the kind recorded for it. `name` is UNIQUE across kinds,
+    /// so a decision must confirm the caller authenticated as the kind that owns
+    /// the row: the write-side guard alone would leave a row that predates it
+    /// (or a hand-edited db) able to lend one kind's bindings to the other.
+    pub principal_kinds: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -422,6 +427,10 @@ impl PolicyStore {
     ) -> PolicyDecision {
         let snapshot = self.snapshot();
         let cap = capability.as_str();
+
+        if let Some(denial) = kind_mismatch_denial(&snapshot, kind, principal, cap) {
+            return denial;
+        }
 
         let role_names: Vec<String> = match snapshot.bindings.get(principal) {
             Some(roles) if !roles.is_empty() => roles.clone(),
@@ -952,6 +961,9 @@ impl PolicyStore {
     ) -> bool {
         let snapshot = self.snapshot();
         let cap = capability.as_str();
+        if kind_mismatch_denial(&snapshot, kind, principal, cap).is_some() {
+            return false;
+        }
         let role_names: Vec<String> = match snapshot.bindings.get(principal) {
             Some(roles) if !roles.is_empty() => roles.clone(),
             Some(_) => return false,
@@ -986,6 +998,43 @@ impl PolicyStore {
             .ok()?;
         group.flatten()
     }
+}
+
+/// Deny when the row for `principal` belongs to a different kind than the
+/// caller authenticated as.
+///
+/// Defence in depth. `bind_as` / `unbind_as` / `insert_principal_of_kind` all
+/// refuse to create such a row, but a row that predates those guards (or a
+/// hand-edited database) would otherwise let one kind wield the other's
+/// bindings — verified: an OAuth caller named like a superadmin key gained
+/// `command:exec`. Fail closed rather than trust the write path alone.
+fn kind_mismatch_denial(
+    snapshot: &PolicySnapshot,
+    kind: PrincipalKind,
+    principal: &str,
+    cap: &str,
+) -> Option<PolicyDecision> {
+    let recorded = snapshot.principal_kinds.get(principal)?;
+    if recorded == kind.as_str() {
+        return None;
+    }
+    tracing::error!(
+        principal,
+        recorded_kind = recorded.as_str(),
+        caller_kind = kind.as_str(),
+        "principal kind mismatch — denying; the policy database has a row owned by \
+         another credential kind"
+    );
+    Some(PolicyDecision {
+        allowed: false,
+        require_approval: false,
+        capability: cap.to_string(),
+        matched: Vec::new(),
+        reason: format!(
+            "principal '{principal}' is recorded as {recorded}, but this call authenticated as {}",
+            kind.as_str()
+        ),
+    })
 }
 
 /// Pre-P0 rules for a principal that has not been materialised yet.
@@ -1395,11 +1444,16 @@ fn load_snapshot(conn: &Connection) -> Result<PolicySnapshot> {
 
     let mut bindings: HashMap<String, Vec<String>> = HashMap::new();
     let mut known_principals = HashSet::new();
+    let mut principal_kinds: HashMap<String, String> = HashMap::new();
     {
-        let mut stmt = conn.prepare("SELECT name FROM principals")?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut stmt = conn.prepare("SELECT name, kind FROM principals")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
         for row in rows {
-            known_principals.insert(row?);
+            let (name, kind) = row?;
+            known_principals.insert(name.clone());
+            principal_kinds.insert(name, kind);
         }
     }
     {
@@ -1424,6 +1478,7 @@ fn load_snapshot(conn: &Connection) -> Result<PolicySnapshot> {
         roles,
         bindings,
         known_principals,
+        principal_kinds,
     })
 }
 
@@ -2446,6 +2501,75 @@ mod tests {
         assert_eq!(row.group, None);
         assert_eq!(row.status, None);
         assert!(!row.legacy_fallback);
+    }
+
+    #[test]
+    fn runtime_denies_a_cross_kind_row_even_if_one_already_exists() {
+        // The write-side guards cannot repair a row that predates them (or a
+        // hand-edited db). Without a runtime check an OAuth caller named like a
+        // superadmin key wields that key's grants.
+        let store = open_store(&[("root", None)]);
+        // `root` stays an api_key row holding legacy-superadmin. The attacker is
+        // an OAuth caller whose IdP happened to mint sub="root".
+        for cap in [
+            Capability::CommandExec,
+            Capability::HostRead,
+            Capability::PolicyWrite,
+        ] {
+            let d = store.check_as(PrincipalKind::OAuth, "root", None, cap, None);
+            assert!(!d.allowed, "{cap:?} must be denied: {}", d.reason);
+            assert!(d.reason.contains("recorded as api_key"), "{}", d.reason);
+            assert!(!store.allows_all_as(PrincipalKind::OAuth, "root", None, cap));
+        }
+        // The genuine key is unaffected.
+        assert!(
+            store
+                .check_as(
+                    PrincipalKind::ApiKey,
+                    "root",
+                    None,
+                    Capability::CommandExec,
+                    None
+                )
+                .allowed
+        );
+    }
+
+    #[test]
+    fn matching_kind_is_unaffected_by_the_runtime_check() {
+        let store = open_store(&[("root", None), ("ci", Some("dev"))]);
+        store
+            .bind_as(PrincipalKind::OAuth, "idp-sub-ok", "admin")
+            .unwrap();
+        assert!(
+            store
+                .check_as(
+                    PrincipalKind::OAuth,
+                    "idp-sub-ok",
+                    None,
+                    Capability::HostRead,
+                    None
+                )
+                .allowed
+        );
+        assert!(
+            store
+                .check_as(
+                    PrincipalKind::ApiKey,
+                    "ci",
+                    Some("dev"),
+                    Capability::HostRead,
+                    Some(&host("devhost", Some("dev")))
+                )
+                .allowed
+        );
+        // An unmaterialised key must still reach the legacy fallback.
+        assert!(store.allows_all_as(
+            PrincipalKind::ApiKey,
+            "never-materialised",
+            None,
+            Capability::CommandExec
+        ));
     }
 
     #[test]

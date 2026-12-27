@@ -144,9 +144,13 @@ clum-mcp policy explain --key <token-sub> --oauth --tool exec --host tf001
    下次登录覆盖——要标注身份请在 IdP 侧改，或直接用 `--user` 绑定。
 3. **`name` 不跨 kind 复用，操作也不跨 kind 生效**：`principals.name` 全局 UNIQUE 且
    snapshot 只按 name 索引绑定。若某 IdP 用用户名作 `sub`（如 `sub: "root"`），复用该行
-   会让它继承 API key 的绑定。`ensure_principal`、`insert_principal_of_kind`、`unbind_as`
-   **三处**都校验 kind，冲突即报错。因此撤销 OAuth 主体权限必须用
-   `role unbind-oauth`，`role unbind --key` 只作用于 API key。
+   会让它继承 API key 的绑定。因此**写入与判定两侧都校验 kind**：
+   - 写入侧 `ensure_principal`、`insert_principal_of_kind`、`unbind_as` 冲突即报错；
+   - 判定侧 `check_as` / `allows_all_as` 比对 snapshot 记录的 kind 与本次认证方式，
+     不符即拒绝并 `error` 日志。**纵深防御**：写入侧无法修复早于它的历史行或手工改过的库，
+     实测那种行会让 OAuth 调用方拿到超管 key 的 `command:exec`。
+
+   撤销 OAuth 主体权限必须用 `role unbind-oauth`，`role unbind --key` 只作用于 API key。
 
 可读名在 OAuth 主体**首次认证调用后**记录（本服务不拉取 IdP 用户目录，也不调 userinfo），
 且记录发生在授权判定**之前**——被拒绝的主体同样可查，那正是需要它的时刻。
