@@ -3,6 +3,7 @@
 > 状态：Final v5（经 Oracle 审查 + PiloTY 对比 + E2E 测试验证） | 日期：2026-07-14
 > 实施后注（2026-09-12 核验）：文中"当前/变更后"对照以 `crates/rmux-bridge/src/terminal_state.rs` 实现为准；实现侧另新增 zsh 主题（agnoster/p10k）中线标记、vim 检测等测试用例；§6.1 个别测试期望值已被实现修正（见该测试处更正注）。
 > 实施后注（2026-12-16）：clum bridge 接入 rmux 0.11 后，`detect_terminal_state_with_foreground` 在屏幕启发式之外查询 `pane.foreground_state()`，仅信任 `sources.command == Process`：前台 vim/nano/emacs 等归为 `editor`，less/more/man 等归为 `pager`，python/node/mysql 等归为 `repl`，其他非 shell 进程归为 `running`；shell 前景保留启发式结果，`password`/`confirm` 优先级最高，查询失败或仅 `RootProcess` 时回退启发式。枚举、响应字段与 exec fail-closed 门禁语义不变。
+> 实施后注（2026-12-28，v6）：真实终端复现修复三处——① 密码/确认检测提到「光标不可见」分支之前（隐藏光标的密码提示不再误判 Running，避免凭据明文入审计链）；② 裸 `>`（PS2/heredoc 续行）判 Unknown，不再误判 Ready 导致命令注入成 heredoc 数据；③ 编辑器/分页器标记改在 12 行窗口内匹配，避免命令输出含标记字样误判。详见 §3.4 v6 修订说明。枚举与响应字段不变。
 
 ---
 
@@ -216,25 +217,41 @@ fn detect_terminal_state(text: &str, cursor_col: u16, cursor_visible: bool) -> T
 }
 ```
 
-### 3.4 规则优先级（v4 最终版）
+### 3.4 规则优先级（v6，2026-12-28 修订）
 
 ```
-规则 0: 光标不可见 → 编辑器/分页器/Running
-    ↓
-规则 1: 密码关键词 → Password
+规则 1: 密码关键词 → Password          ← 最先，无论光标可见与否
     ↓
 规则 2: 确认关键词 → Confirm
     ↓
-规则 3: 编辑器标记 → Editor
+规则 0: 光标不可见 → 编辑器/分页器/Running
+    ↓
+规则 3: 编辑器标记（12 行窗口内） → Editor
     ↓
 规则 4: 分页器标记 → Pager
     ↓
 规则 5: REPL 前缀 → Repl
     ↓
+规则 5b: 裸 ">"（PS2/heredoc 续行） → Unknown
+    ↓
 规则 6: Shell 提示符 → cursor col=0 ? Running : Ready   ← cursor 是二次验证
     ↓
 Unknown
 ```
+
+> **v6 修订说明**（2026-12-28，真实终端复现后修复三处）：
+>
+> 1. **密码/确认提到「光标不可见」之前**。v2 只把密码提到 `cursor_col=0` 之前，
+>    漏了 `cursor_visible` 这一半：程序先打 `\x1b[?25l` 隐藏光标再 `read -s` 时，
+>    密码提示落到规则 0 判 Running，而审计脱敏只认 `password`，凭据会明文写入
+>    不可撤销的哈希链。现密码/确认检测无论光标可见与否都最先执行。
+> 2. **裸 `>` 判 Unknown**。v3 声称「heredoc `>` 不以 `$`/`#`/`%` 结尾，落到
+>    Unknown」，但规则 6 的提示符列表含 `>`，实际判 Ready——exec 会把命令注入成
+>    heredoc 数据（实测写入文件而非执行）。现单独一行的 `>`（trim 后恰为 `>`）
+>    判 Unknown；带前缀的 `xxx>`（自定义 PS1、`mysql>` 等）不受影响。
+> 3. **编辑器/分页器标记改在 12 行窗口内匹配**。原用全屏 `text.contains`，命令
+>    输出恰含 `-- INSERT --`/`[New]` 等字样会误判 Editor。标记本就在屏幕底部，
+>    窗口匹配不损失识别能力（现有 vim 用例全部仍通过）。
 
 > **v3 修订说明**（对比 PiloTY 后调整）：
 >
@@ -247,10 +264,12 @@ Unknown
 > cursor 位置区分"真正的提示符"和"命令输出中的提示符文本"。
 >
 > 这样做的好处：
-> - heredoc `>` 等待输入 → 不以 `$`/`#`/`%` 结尾，不会被 shell 提示符分支捕获，
->   最终落到 Unknown（比误判为 Running 更安全）
 > - `echo "$"` 输出 → 匹配 `$` 结尾 + cursor col=0 → 正确判为 Running
 > - `user@host:~$` → 匹配 `$` 结尾 + cursor col=14 → 正确判为 Ready
+>
+> ⚠️ **v3 的一处错误已在 v6 修正**：原文称「heredoc `>` 不以 `$`/`#`/`%` 结尾，
+> 不会被 shell 提示符分支捕获」——但规则 6 的列表实际含 `>`，裸 `>` 会被判 Ready。
+> v6 新增规则 5b 把裸 `>` 判 Unknown，才真正达成 v3 声称的安全性质。
 
 ---
 
@@ -679,6 +698,7 @@ mod tests {
 | v3 | 2026-07-13 | 对比 PiloTY 排序后修订：① cursor_col=0 从独立规则改为 shell 提示符的二次验证（借鉴 PiloTY 做法，避免 heredoc 等非 shell 场景误判）② 规则编号重排为 0-7 ③ 更新测试用例适配新逻辑 |
 | v4 | 2026-07-13 | E2E 测试后修订：① 修复 vim 新文件检测（添加 `[New]` 标记 + `~` 行计数启发式）② 新增 2 个测试用例（vim_new_file、vim_tilde_lines）③ 全部 11 个 E2E 场景通过验证 |
 | v5 | 2026-07-13 | MCP Server 重启后验证：exec 工具成功返回 `terminal_state` 和 `cursor` 字段，所有 12 个 E2E 场景全部通过 |
+| v6 | 2026-12-28 | 真实终端复现修复三处：① 密码/确认提到「光标不可见」之前（补全 v2 漏掉的 cursor_visible 半边，防隐藏光标密码误判 Running 致凭据入审计链）② 裸 `>` 判 Unknown（修正 v3 声称却未实现的 heredoc 安全性质，防命令注入成 heredoc 数据）③ 编辑器/分页器标记改 12 行窗口内匹配（防输出含标记字样误判）。新增 7 个守护测试，真实终端复测 heredoc/隐藏光标密码/vim/less/REPL 无回归 |
 
 ---
 

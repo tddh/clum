@@ -45,23 +45,13 @@ pub fn detect_terminal_state(text: &str, cursor_col: u16, cursor_visible: bool) 
     let window_start = effective_end.saturating_sub(12);
     let window = &lines[window_start..effective_end];
     let tail = window.last().map(|l| l.trim()).unwrap_or("");
-
-    // ── 规则 0：光标不可见 → 先检查编辑器/分页器，否则 Running ──
-    if !cursor_visible {
-        if text.contains("-- INSERT --")
-            || text.contains("-- VISUAL --")
-            || text.contains("-- NORMAL --")
-            || text.contains("-- REPLACE --")
-        {
-            return TerminalState::Editor;
-        }
-        if text.contains("(END)") || text.contains("(end)") || tail.starts_with(':') {
-            return TerminalState::Pager;
-        }
-        return TerminalState::Running;
-    }
+    let window_text = window.join("\n");
 
     // ── 规则 1：密码提示（最高优先级，安全相关） ──
+    // 必须先于「光标不可见」分支：隐藏光标的密码提示（如程序先打
+    // `\x1b[?25l` 再 read -s）若落到 Running，审计脱敏只认 password，
+    // 凭据会明文写入不可撤销的哈希链。与 v2 把密码提到 cursor_col=0
+    // 之前是同一原则——这里补全 cursor_visible 的另一半。
     let password_keywords = [
         "password:",
         "Password:",
@@ -99,7 +89,24 @@ pub fn detect_terminal_state(text: &str, cursor_col: u16, cursor_visible: bool) 
         }
     }
 
+    // ── 规则 0：光标不可见 → 先检查编辑器/分页器，否则 Running ──
+    if !cursor_visible {
+        if window_text.contains("-- INSERT --")
+            || window_text.contains("-- VISUAL --")
+            || window_text.contains("-- NORMAL --")
+            || window_text.contains("-- REPLACE --")
+        {
+            return TerminalState::Editor;
+        }
+        if window_text.contains("(END)") || window_text.contains("(end)") || tail.starts_with(':') {
+            return TerminalState::Pager;
+        }
+        return TerminalState::Running;
+    }
+
     // ── 规则 3：编辑器 ──
+    // 标记只在 12 行窗口内匹配（编辑器标记本就在屏幕底部）：全屏匹配会把
+    // 命令输出里恰好含 "-- INSERT --"/"[New]" 等字样的行误判成编辑器。
     let editor_markers = [
         "-- INSERT --",
         "-- VISUAL --",
@@ -113,7 +120,7 @@ pub fn detect_terminal_state(text: &str, cursor_col: u16, cursor_visible: bool) 
         "Pico editor",
     ];
     for marker in &editor_markers {
-        if text.contains(marker) {
+        if window_text.contains(marker) {
             return TerminalState::Editor;
         }
     }
@@ -127,7 +134,7 @@ pub fn detect_terminal_state(text: &str, cursor_col: u16, cursor_visible: bool) 
     if tail.starts_with(':')
         || tail.contains("(END)")
         || tail.contains("(end)")
-        || (text.contains("Manual page") && tail.contains("(press h for help)"))
+        || (window_text.contains("Manual page") && tail.contains("(press h for help)"))
     {
         return TerminalState::Pager;
     }
@@ -138,6 +145,14 @@ pub fn detect_terminal_state(text: &str, cursor_col: u16, cursor_visible: bool) 
         if tail.starts_with(prefix) {
             return TerminalState::Repl;
         }
+    }
+
+    // ── 规则 5b：裸 ">" 是 PS2/heredoc 续行提示符，不是 shell ready ──
+    // bash 的 PS2 与 heredoc 续行都是单独一行的 "> "。若判 Ready，exec 会把
+    // 命令注入成 heredoc 数据（实测写入文件而非执行）。带前缀的 "xxx>"
+    // （user@host>、mysql> 等）不在此列，仍走规则 5/6。判 Unknown 是安全方向。
+    if tail == ">" {
+        return TerminalState::Unknown;
     }
 
     // ── 规则 6：Shell 提示符 + cursor 二次验证 ──
@@ -459,6 +474,95 @@ mod tests {
             detect_terminal_state("➜ ~ git:(main)", 0, true),
             TerminalState::Running
         );
+    }
+
+    // ── 隐藏光标的密码/确认提示（规则顺序修复） ──
+    #[test]
+    fn test_password_with_hidden_cursor() {
+        // 程序先打 \x1b[?25l 再 read -s：光标不可见，但仍是密码提示。
+        // 若判 Running，审计脱敏失效，凭据明文入哈希链。
+        assert_eq!(
+            detect_terminal_state("[sudo] password for user: ", 0, false),
+            TerminalState::Password
+        );
+        assert_eq!(
+            detect_terminal_state("Password: ", 10, false),
+            TerminalState::Password
+        );
+        assert_eq!(
+            detect_terminal_state("Enter passphrase: ", 0, false),
+            TerminalState::Password
+        );
+    }
+
+    #[test]
+    fn test_confirm_with_hidden_cursor() {
+        assert_eq!(
+            detect_terminal_state(
+                "Are you sure you want to continue connecting (yes/no)? ",
+                0,
+                false
+            ),
+            TerminalState::Confirm
+        );
+    }
+
+    #[test]
+    fn test_hidden_cursor_without_prompt_is_still_running() {
+        // 无密码/确认关键词时，光标不可见仍判 Running（原语义不变）
+        assert_eq!(
+            detect_terminal_state("some random output", 5, false),
+            TerminalState::Running
+        );
+    }
+
+    // ── 裸 ">" 续行提示符（PS2 / heredoc） ──
+    #[test]
+    fn test_bare_gt_is_continuation_not_ready() {
+        // bash PS2 与 heredoc 续行都是单独一行 "> "。判 Ready 会把 exec
+        // 的命令注入成 heredoc 数据（实测写入文件而非执行）。
+        assert_eq!(detect_terminal_state("> ", 2, true), TerminalState::Unknown);
+        assert_eq!(detect_terminal_state(">", 1, true), TerminalState::Unknown);
+        assert_eq!(
+            detect_terminal_state("cat <<EOF\n> hello\n> ", 2, true),
+            TerminalState::Unknown
+        );
+    }
+
+    #[test]
+    fn test_prefixed_gt_prompt_still_works() {
+        // 带前缀的 ">" 提示符（自定义 PS1、REPL）不受裸 ">" 规则影响
+        assert_eq!(
+            detect_terminal_state("user@host> ", 10, true),
+            TerminalState::Ready
+        );
+        assert_eq!(
+            detect_terminal_state("mysql> ", 7, true),
+            TerminalState::Repl
+        );
+    }
+
+    // ── 编辑器标记只在窗口内匹配 ──
+    #[test]
+    fn test_editor_marker_in_output_above_window_is_not_editor() {
+        // 命令输出含 "-- INSERT --" 字样但已在 12 行窗口之外：
+        // 全屏匹配会误判 Editor，窗口匹配正确判 Ready。
+        let mut lines: Vec<String> = vec!["-- INSERT --".to_string()];
+        for i in 0..15 {
+            lines.push(format!("output line {i}"));
+        }
+        lines.push("user@host:~$ ".to_string());
+        assert_eq!(
+            detect_terminal_state(&lines.join("\n"), 14, true),
+            TerminalState::Ready
+        );
+    }
+
+    #[test]
+    fn test_editor_marker_within_window_still_detected() {
+        // 标记在窗口内（编辑器状态行本就在屏幕底部）仍识别
+        let text = "code line\n-- INSERT --                                        2,1";
+        assert_eq!(detect_terminal_state(text, 5, true), TerminalState::Editor);
     }
 
     #[test]
