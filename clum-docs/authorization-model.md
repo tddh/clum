@@ -171,6 +171,15 @@ clum-mcp policy explain --key <token-sub> --oauth --tool exec --host tf001
 表格会截断，加标签前缀会把命令整条挤出视图（实测缺陷）。标记保留在库与
 `--format json` 中，即使主体行日后被删也能判断认证方式。
 
+> **WHO 列是「当前标签」，不是「当时标签」**：它在查询时 join `principals`，
+> 所以账号改名后，历史事件也会显示新标签。取证时以 `agent_name`（链内、稳定）
+> 为准；标签的历次变更本身写入哈希链，可据此还原当时的归属：
+> - 管理员改标签 → `principal set-display …`（`ConfigReload`）；
+> - IdP 侧改名 → `auth=oauth display-name changed from=<旧> to=<新>`，
+>   **仅在实际变化时**记录一条，不会每请求刷。
+>
+> 两条路径都留痕，改名不会让历史归属无从追溯。
+
 ### 4.4 OAuth 认证边界
 
 配置见 `config/server-config.yaml.example` 的 `oauth:` 段；**启动时读取一次，变更需重启**。

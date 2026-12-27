@@ -670,19 +670,27 @@ impl PolicyStore {
     /// OAuth only: the IdP owns the label and re-reports it on every request.
     /// An operator-set label goes through [`Self::set_display_name`] instead,
     /// which this path must never overwrite.
+    /// Returns the previous label when it actually changed, so the caller can
+    /// record the change in the audit chain.
+    ///
+    /// The WHO column of `audit query` resolves labels from `principals` at read
+    /// time, so a renamed account makes historical rows show the *current*
+    /// label. `agent_name` (the stable key) is chain evidence, but an OAuth `sub`
+    /// is opaque — without a recorded rename the old attribution is unrecoverable.
+    /// An operator's `set-display` already logs; an IdP-side rename must too.
     pub fn note_display_name(
         &self,
         kind: PrincipalKind,
         principal_name: &str,
         display_name: &str,
-    ) -> Result<()> {
+    ) -> Result<Option<Option<String>>> {
         if display_name.is_empty() || display_name == principal_name {
-            return Ok(());
+            return Ok(None);
         }
         let conn = self.db.lock();
         let id = match insert_principal_of_kind(&conn, principal_name, kind)? {
             Some(id) => id,
-            None => return Ok(()),
+            None => return Ok(None),
         };
         // Only write when it actually changed: this runs on every request, and
         // bumping the revision each time would force a snapshot reload per call.
@@ -695,7 +703,7 @@ impl PolicyStore {
             .optional()?
             .flatten();
         if current.as_deref() == Some(display_name) {
-            return Ok(());
+            return Ok(None);
         }
         conn.execute(
             "UPDATE principals SET display_name = ?1 WHERE id = ?2",
@@ -704,7 +712,7 @@ impl PolicyStore {
         bump_revision(&conn)?;
         drop(conn);
         self.reload()?;
-        Ok(())
+        Ok(Some(current))
     }
 
     /// Set an operator-chosen label, for either kind of principal.
@@ -2501,6 +2509,37 @@ mod tests {
         assert_eq!(row.group, None);
         assert_eq!(row.status, None);
         assert!(!row.legacy_fallback);
+    }
+
+    #[test]
+    fn label_change_reports_the_previous_value_once() {
+        // The caller logs the rename so historical WHO attribution stays
+        // recoverable; it must fire only on an actual change, not per request.
+        let store = open_store(&[("root", None)]);
+        assert_eq!(
+            store
+                .note_display_name(PrincipalKind::OAuth, "sub-x", "old@example.com")
+                .unwrap(),
+            Some(None) // first sighting: no previous label
+        );
+        assert_eq!(
+            store
+                .note_display_name(PrincipalKind::OAuth, "sub-x", "old@example.com")
+                .unwrap(),
+            None // unchanged
+        );
+        assert_eq!(
+            store
+                .note_display_name(PrincipalKind::OAuth, "sub-x", "new@example.com")
+                .unwrap(),
+            Some(Some("old@example.com".to_string()))
+        );
+        assert_eq!(
+            store
+                .note_display_name(PrincipalKind::OAuth, "sub-x", "new@example.com")
+                .unwrap(),
+            None
+        );
     }
 
     #[test]

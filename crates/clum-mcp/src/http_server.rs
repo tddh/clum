@@ -37,6 +37,10 @@ struct AuthState {
     /// with OAuth off this is always true, so `accept_static_bearer: false` in a
     /// disabled `oauth:` block cannot lock out every key.
     accept_api_keys: bool,
+    /// For recording an IdP-side rename. The WHO column resolves labels at read
+    /// time, so without a chain entry the old attribution of historical events
+    /// would be unrecoverable.
+    audit_db: Arc<crate::audit::AuditDb>,
 }
 
 impl AuthState {
@@ -371,12 +375,42 @@ async fn auth_middleware(
                         // subject is, which is exactly when the label is needed.
                         // Best-effort — bookkeeping must not fail a valid token.
                         if let Some(label) = token.principal.as_deref() {
-                            if let Err(e) = auth.policy.note_display_name(
+                            match auth.policy.note_display_name(
                                 crate::policy::PrincipalKind::OAuth,
                                 &subject,
                                 label,
                             ) {
-                                tracing::debug!(error = %e, "could not record OAuth display name");
+                                // Only on an actual change, so this does not log
+                                // per request. Keeps historical WHO attribution
+                                // recoverable after the IdP renames an account.
+                                Ok(Some(previous)) => {
+                                    auth.audit_db
+                                        .log(clum_core::types::AuditEvent {
+                                            event_id: uuid::Uuid::new_v4(),
+                                            timestamp: chrono::Utc::now(),
+                                            agent_name: subject.clone(),
+                                            host_name: String::new(),
+                                            session_name: String::new(),
+                                            pane_id: None,
+                                            operation_id: None,
+                                            action: clum_core::types::AuditAction::ConfigReload,
+                                            detail: format!(
+                                                "auth=oauth display-name changed from={} to={label}",
+                                                previous.as_deref().unwrap_or("(none)")
+                                            ),
+                                            redacted: false,
+                                            output_summary: None,
+                                            success: true,
+                                            duration_ms: 0,
+                                            error_message: None,
+                                        })
+                                        .await;
+                                }
+                                Ok(None) => {}
+                                Err(e) => tracing::debug!(
+                                    error = %e,
+                                    "could not record OAuth display name"
+                                ),
                             }
                         }
                         if request.uri().path().starts_with("/recordings") {
@@ -596,6 +630,7 @@ pub async fn run_http_server(
     let mut session_manager = LocalSessionManager::default();
     session_manager.session_config.keep_alive = Some(std::time::Duration::from_secs(3600));
 
+    let audit_for_auth = Arc::clone(&ctx.audit_db);
     let policy_for_auth = Arc::clone(&ctx.policy);
     let router_for_auth = Arc::clone(&ctx.router);
     let service = StreamableHttpService::new(
@@ -634,6 +669,7 @@ pub async fn run_http_server(
         // while `auth_enabled()` still reports "no auth" and lets loopback
         // through as bootstrap superadmin.
         accept_api_keys: !oauth_enabled || oauth_settings.accept_static_bearer,
+        audit_db: audit_for_auth,
     };
     let app = app.layer(middleware::from_fn_with_state(auth_state, auth_middleware));
     // RFC 9728 protected-resource metadata MUST be reachable without a
@@ -761,6 +797,7 @@ mod tests {
         bridge_token: String,
         download_token: String,
         policy: Arc<crate::policy::PolicyStore>,
+        audit_db: Arc<crate::audit::AuditDb>,
         _tmp: tempfile::TempDir,
     }
 
@@ -846,6 +883,7 @@ mod tests {
             Arc::new(crate::router::HostRouter::from_file(&hosts_path).expect("load empty hosts"));
         let policy = crate::policy::PolicyStore::open(&tmp.path().join("keys.db"))
             .expect("open policy store");
+        let audit_db = Arc::new(crate::audit::AuditDb::open_in_memory().expect("audit db"));
         let auth_state = AuthState {
             store: key_store,
             download_tokens,
@@ -854,6 +892,7 @@ mod tests {
             router,
             oauth: oauth.clone(),
             accept_api_keys,
+            audit_db: Arc::clone(&audit_db),
         };
         let app = app.layer(middleware::from_fn_with_state(auth_state, auth_middleware));
         // Metadata must be reachable without a credential, exactly as in prod.
@@ -872,6 +911,7 @@ mod tests {
             bridge_token,
             download_token,
             policy: Arc::clone(&policy),
+            audit_db,
             _tmp: tmp,
         }
     }
@@ -1543,6 +1583,61 @@ mod tests {
             request(&env, "GET", "/recordings/testhost/tf01.cast", Some(&token)).await,
             StatusCode::FORBIDDEN
         );
+    }
+
+    #[tokio::test]
+    async fn idp_rename_is_recorded_so_old_attribution_stays_recoverable() {
+        // The WHO column resolves labels at read time, so after a rename the
+        // historical rows show the new label. The chain must carry the change,
+        // otherwise the old attribution is lost (an OAuth `sub` is opaque).
+        let (env, authority) = oauth_env(true, true, |_| {}).await;
+        for label in ["before@example.test", "after@example.test"] {
+            let token = authority
+                .token()
+                .subject("idp-renamed")
+                .claim("preferred_username", label)
+                .sign();
+            let _ = request(&env, "GET", "/recordings/testhost/x.cast", Some(&token)).await;
+        }
+        // Repeating the same label must not log again.
+        let token = authority
+            .token()
+            .subject("idp-renamed")
+            .claim("preferred_username", "after@example.test")
+            .sign();
+        let _ = request(&env, "GET", "/recordings/testhost/x.cast", Some(&token)).await;
+
+        let json = env
+            .audit_db
+            .query(
+                crate::audit::query::QueryParams {
+                    host: None,
+                    action: None,
+                    agent: Some("idp-renamed".into()),
+                    since: None,
+                    until: None,
+                    success: None,
+                    limit: None,
+                    host_names: None,
+                },
+                crate::audit::query::OutputFormat::Json,
+            )
+            .await
+            .unwrap();
+        assert!(
+            json.contains("from=(none) to=before@example.test"),
+            "{json}"
+        );
+        assert!(
+            json.contains("from=before@example.test to=after@example.test"),
+            "{json}"
+        );
+        assert_eq!(
+            json.matches("display-name changed").count(),
+            2,
+            "only actual changes may be logged: {json}"
+        );
+        assert!(env.audit_db.verify_chain().await.unwrap().ok);
     }
 
     // ── Regression guards for the review findings ─────────────────────────
