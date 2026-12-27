@@ -60,9 +60,6 @@ pub struct ToolContext {
     /// How [`Self::principal_name`] authenticated. Per-request like the name;
     /// an OAuth subject must never reach the API-key legacy fallback.
     pub principal_kind: Arc<std::sync::Mutex<crate::policy::PrincipalKind>>,
-    /// IdP-supplied label for an OAuth subject, for audit readability only.
-    /// Authorization uses [`Self::principal_name`].
-    pub principal_display: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl Clone for ToolContext {
@@ -113,12 +110,6 @@ impl Clone for ToolContext {
                     .principal_kind
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()),
-            )),
-            principal_display: Arc::new(std::sync::Mutex::new(
-                self.principal_display
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone(),
             )),
         }
     }
@@ -1140,7 +1131,6 @@ mod tests {
                 .expect("open policy store"),
             principal_name: Arc::new(std::sync::Mutex::new(Some("test".to_string()))),
             principal_kind: Arc::new(std::sync::Mutex::new(crate::policy::PrincipalKind::ApiKey)),
-            principal_display: Arc::new(std::sync::Mutex::new(None)),
         };
         (ctx, tmp)
     }

@@ -407,7 +407,6 @@ async fn main() -> anyhow::Result<()> {
         policy: Arc::clone(&policy),
         principal_name: Arc::new(std::sync::Mutex::new(None)),
         principal_kind: Arc::new(std::sync::Mutex::new(crate::policy::PrincipalKind::ApiKey)),
-        principal_display: Arc::new(std::sync::Mutex::new(None)),
     });
 
     match cli.mode.as_str() {
@@ -530,7 +529,9 @@ async fn run_agent_command(args: &[String]) -> anyhow::Result<()> {
     match args.first().map(|s| s.as_str()) {
         Some("add") => {
             let name = args.get(1).ok_or_else(|| {
-                anyhow::anyhow!("usage: clum-mcp agent add <name> (--group <group> | --admin)")
+                anyhow::anyhow!(
+                    "usage: clum-mcp agent add <name> (--group <group> | --admin) [--display <label>]"
+                )
             })?;
             let is_admin = args.iter().any(|a| a == "--admin");
             let group = args
@@ -545,6 +546,17 @@ async fn run_agent_command(args: &[String]) -> anyhow::Result<()> {
             }
             let group = if is_admin { None } else { group };
             let key = store.add(name, group).await?;
+            // Convenience for `principal set-display --key`: the key name is
+            // often a role ("ci", "omp-agent"), so record who owns it up front.
+            if let Some(display) = args
+                .iter()
+                .position(|a| a == "--display")
+                .and_then(|i| args.get(i + 1))
+            {
+                let policy = crate::policy::PolicyStore::open(&db_path)?;
+                policy.set_display_name(crate::policy::PrincipalKind::ApiKey, name, display)?;
+                println!("Display name: {display}");
+            }
             println!("API Key: {key}");
             if let Some(g) = group {
                 println!("Group: {g}");
@@ -555,13 +567,26 @@ async fn run_agent_command(args: &[String]) -> anyhow::Result<()> {
         }
         Some("list") => {
             let keys = store.list().await;
-            println!("NAME         KEY PREFIX           GROUP        CREATED                LAST USED              STATUS");
+            // Labels live in `principals`; show them here too so this listing
+            // answers "whose key is this" without a second command.
+            let labels: std::collections::HashMap<String, String> =
+                crate::policy::PolicyStore::open(&db_path)
+                    .and_then(|policy| policy.list_principals())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|p| p.display_name.map(|d| (p.name, d)))
+                    .collect();
+            println!(
+                "{:<12} {:<20} {:<20} {:<12} {:<22} {:<22} STATUS",
+                "NAME", "KEY PREFIX", "DISPLAY", "GROUP", "CREATED", "LAST USED"
+            );
             for k in keys {
                 let status = if k.revoked { "revoked" } else { "active" };
                 println!(
-                    "{:<12} {:<20} {:<12} {:<22} {:<22} {}",
+                    "{:<12} {:<20} {:<20} {:<12} {:<22} {:<22} {}",
                     k.name,
                     k.key_prefix,
+                    labels.get(&k.name).map(String::as_str).unwrap_or("-"),
                     k.group.as_deref().unwrap_or("(admin)"),
                     &k.created_at[..k.created_at.len().min(19)],
                     k.last_used_at
@@ -571,6 +596,7 @@ async fn run_agent_command(args: &[String]) -> anyhow::Result<()> {
                     status,
                 );
             }
+            println!("\nRoles and OAuth subjects: clum-mcp principal list");
         }
         Some("rotate") => {
             let name = args

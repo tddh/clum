@@ -67,26 +67,21 @@ pub(crate) async fn audit_flagged(
     // Record how the caller authenticated inside `detail`, which is already
     // part of the audit hash chain. A separate column would change the chain
     // input and invalidate every historical entry's hash.
+    //
+    // Only the authentication kind goes here, never the label: `detail` also
+    // carries the command, and the table view truncates it — a `user=<label>`
+    // prefix pushed the command out of view entirely. Who acted is resolved
+    // from `principals` into the WHO column instead; this marker survives even
+    // if the principal row is later removed.
     let kind = *ctx.principal_kind.lock().unwrap_or_else(|e| e.into_inner());
-    let detail = if kind == crate::policy::PrincipalKind::OAuth {
-        // `agent_name` stays the opaque `sub` (stable identity); the readable
-        // label rides along in detail so an operator can tell who acted.
-        let who = ctx
-            .principal_display
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let prefix = match who {
-            Some(label) if !label.is_empty() => format!("auth=oauth user={label}"),
-            _ => "auth=oauth".to_string(),
-        };
-        if detail.is_empty() {
-            prefix
-        } else {
-            format!("{prefix} {detail}")
-        }
+    let prefix = match kind {
+        crate::policy::PrincipalKind::OAuth => "auth=oauth",
+        crate::policy::PrincipalKind::ApiKey => "auth=api_key",
+    };
+    let detail = if detail.is_empty() {
+        prefix.to_string()
     } else {
-        detail.to_string()
+        format!("{prefix} {detail}")
     };
     let detail = detail.as_str();
     let event = AuditEvent {

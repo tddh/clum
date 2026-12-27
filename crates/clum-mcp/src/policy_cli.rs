@@ -480,37 +480,83 @@ enum PrincipalCommand {
     /// An OAuth subject's label appears after its first authenticated call —
     /// this server does not pull the IdP user directory.
     List,
+    /// Set a human-readable label for a principal (display and lookup only).
+    ///
+    /// An API key name is chosen by whoever runs `agent add` and is often a
+    /// role rather than a person ("ci", "omp-agent"); this records who it
+    /// actually belongs to. Authorization keeps keying on the name.
+    ///
+    /// For an OAuth subject the IdP re-reports its own label on every request
+    /// and will overwrite this one — set labels on API keys, bind OAuth
+    /// subjects by `--user` instead.
+    SetDisplay {
+        /// API key name (as shown by `clum-mcp agent list`).
+        #[arg(long = "key", conflicts_with = "subject")]
+        key: Option<String>,
+        /// OAuth subject (`sub`).
+        #[arg(long = "subject", conflicts_with = "key")]
+        subject: Option<String>,
+        /// The label, e.g. "张三（运维）".
+        #[arg(long)]
+        display: String,
+    },
 }
 
 pub async fn run_principal_command(args: &[String]) -> Result<()> {
     let cli = PrincipalCli::parse_from(
         std::iter::once("clum-mcp principal".to_string()).chain(args.iter().cloned()),
     );
-    let (_db_path, policy) = open_policy(cli.db)?;
+    let (db_path, policy) = open_policy(cli.db)?;
     match cli.command {
         PrincipalCommand::List => {
             let rows = policy.list_principals()?;
             println!(
-                "{:<10} {:<26} {:<28} {:<20} ROLES",
-                "KIND", "NAME (authorization key)", "DISPLAY NAME", "CREATED"
+                "{:<8} {:<26} {:<24} {:<8} {:<8} {:<20} ROLES",
+                "KIND", "NAME (authorization key)", "DISPLAY", "GROUP", "STATUS", "CREATED"
             );
             if rows.is_empty() {
                 println!("(none)");
             }
             for p in rows {
+                let roles = if p.roles.is_empty() {
+                    "(no bindings — denied)".to_string()
+                } else if p.legacy_fallback {
+                    format!("{} (fallback)", p.roles.join(","))
+                } else {
+                    p.roles.join(",")
+                };
                 println!(
-                    "{:<10} {:<26} {:<28} {:<20} {}",
+                    "{:<8} {:<26} {:<24} {:<8} {:<8} {:<20} {}",
                     p.kind,
                     p.name,
                     p.display_name.as_deref().unwrap_or("-"),
+                    p.group.as_deref().unwrap_or("-"),
+                    p.status.as_deref().unwrap_or("-"),
                     &p.created_at[..p.created_at.len().min(19)],
-                    if p.roles.is_empty() {
-                        "(no bindings — denied)".to_string()
-                    } else {
-                        p.roles.join(",")
-                    }
+                    roles
                 );
             }
+        }
+        PrincipalCommand::SetDisplay {
+            key,
+            subject,
+            display,
+        } => {
+            let (kind, name) = match (key, subject) {
+                (Some(k), None) => (crate::policy::PrincipalKind::ApiKey, k),
+                (None, Some(s)) => (crate::policy::PrincipalKind::OAuth, s),
+                _ => anyhow::bail!("specify exactly one of --key or --subject"),
+            };
+            policy.set_display_name(kind, &name, &display)?;
+            log_change(
+                &db_path,
+                format!(
+                    "principal set-display {} name={name} display={display}",
+                    kind.as_str()
+                ),
+            )
+            .await?;
+            println!("{name} → {display}");
         }
     }
     Ok(())

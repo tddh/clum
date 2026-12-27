@@ -106,8 +106,13 @@ token_ttl_hours: 24
 #   jwks_refresh_interval_secs: 3600      # clum's own periodic JWKS re-read
 #
 #   # ── Identity ──
-#   # Display only (logs/audit). The authorization key is ALWAYS the token's
-#   # `sub`, which is signed and stable.
+#   # Display only (WHO column / logs). The authorization key is ALWAYS the
+#   # token's `sub`, which is signed and stable.
+#   # First present, non-empty claim wins — and availability depends on the IdP:
+#   # Rauthy puts only `email` in the access token even with the `profile` scope;
+#   # `preferred_username` and `name` exist only at its userinfo endpoint, which
+#   # clum never calls (verification is fully local). So with Rauthy the claim
+#   # that actually takes effect here is `email`.
 #   principal_claims: ["preferred_username", "email", "sub"]
 #   # allowed_client_ids: []              # empty = any client granted the audience
 #   # required_claims: {}                 # e.g. { groups: "clum-users" }
@@ -123,3 +128,8 @@ token_ttl_hours: 24
 #   clum-mcp role grant oauth-operator --group dev --actions host:read,command:exec
 #   clum-mcp role bind-oauth --subject <token-sub> --role oauth-operator
 #   clum-mcp policy explain --key <token-sub> --oauth --tool exec --host tf001
+#
+# Who is who, for both kinds of credential (API key names are often a role like
+# "ci" rather than a person, so label them):
+#   clum-mcp principal list
+#   clum-mcp principal set-display --key ci --display "发布机器人"

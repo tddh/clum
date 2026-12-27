@@ -624,7 +624,6 @@ mod tests {
             caller_group: Arc::new(std::sync::Mutex::new(Some(caller_group.to_string()))),
             principal_name: Arc::new(std::sync::Mutex::new(Some("test".to_string()))),
             principal_kind: Arc::new(std::sync::Mutex::new(crate::policy::PrincipalKind::ApiKey)),
-            principal_display: Arc::new(std::sync::Mutex::new(None)),
             current_op: Arc::new(std::sync::Mutex::new(None)),
             forward_manager: Arc::new(crate::forward::ForwardManager::new()),
             stream_manager: Arc::new(crate::stream::StreamManager::new()),

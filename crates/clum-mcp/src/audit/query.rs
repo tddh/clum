@@ -121,7 +121,7 @@ impl AuditDb {
             let results: Vec<AuditRow> = rows.filter_map(|r| r.ok()).collect();
 
             match format {
-                OutputFormat::Table => Ok(format_table(&results)),
+                OutputFormat::Table => Ok(format_table(&results, &display_labels(&conn))),
                 OutputFormat::Json => Ok(serde_json::to_string_pretty(&results)?),
                 OutputFormat::Jsonl => {
                     let lines: Vec<String> = results
@@ -258,40 +258,264 @@ impl AuditDb {
 
 // ── format_table() ─────────────────────────────────────────────────────────
 
-fn format_table(rows: &[AuditRow]) -> String {
+/// Truncate by characters, not bytes: a label or command containing CJK would
+/// otherwise panic when the byte cut lands inside a multi-byte character.
+fn ellipsis(value: &str, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        return value.to_string();
+    }
+    let kept: String = value.chars().take(max_chars - 1).collect();
+    format!("{kept}…")
+}
+
+/// Principal name → display label, for the WHO column. Best-effort: the policy
+/// tables may not exist yet (a fresh audit-only database), and a missing label
+/// must never stop an operator from reading the log.
+fn display_labels(conn: &rusqlite::Connection) -> std::collections::HashMap<String, String> {
+    let mut labels = std::collections::HashMap::new();
+    let Ok(mut stmt) =
+        conn.prepare("SELECT name, display_name FROM principals WHERE display_name IS NOT NULL")
+    else {
+        return labels;
+    };
+    if let Ok(rows) = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    }) {
+        for (name, label) in rows.flatten() {
+            labels.insert(name, label);
+        }
+    }
+    labels
+}
+
+fn format_table(rows: &[AuditRow], labels: &std::collections::HashMap<String, String>) -> String {
     if rows.is_empty() {
         return "No events found.".to_string();
     }
 
     let mut out = String::new();
     out.push_str(&format!(
-        "{:<6} {:<26} {:<6} {:<10} {:<15} {:<20} {:<6} {}\n",
-        "ID", "TIME", "HOST", "AGENT", "ACTION", "DETAIL", "DUR", "OK"
+        "{:<6} {:<26} {:<6} {:<10} {:<22} {:<15} {:<28} {:<6} {}\n",
+        "ID", "TIME", "HOST", "AGENT", "WHO", "ACTION", "DETAIL", "DUR", "OK"
     ));
-    out.push_str(&"-".repeat(110));
+    out.push_str(&"-".repeat(134));
     out.push('\n');
 
     for row in rows {
-        let time_short = if row.timestamp.len() > 25 {
-            &row.timestamp[..25]
-        } else {
-            &row.timestamp
-        };
+        let time_short = ellipsis(&row.timestamp, 26);
         let dur = if row.duration_ms > 0 {
             format!("{}ms", row.duration_ms)
         } else {
             "-".to_string()
         };
         let ok = if row.success { "✅" } else { "❌" };
-        let detail = if row.detail.len() > 18 {
-            format!("{}…", &row.detail[..17])
-        } else {
-            row.detail.clone()
-        };
+        // Identity lives in its own column so it cannot crowd the command out
+        // of DETAIL. `agent_name` stays the stable key (the audit chain input).
+        let who = labels
+            .get(&row.agent_name)
+            .map(String::as_str)
+            .unwrap_or("-");
+        // The `auth=` marker is chain evidence, not reading material: WHO and
+        // AGENT already say who acted, so show the operation itself here. The
+        // marker stays in the stored detail and in --format json.
+        let shown_detail = row
+            .detail
+            .strip_prefix("auth=oauth ")
+            .or_else(|| row.detail.strip_prefix("auth=api_key "))
+            .unwrap_or(&row.detail);
         out.push_str(&format!(
-            "{:<6} {:<26} {:<6} {:<10} {:<15} {:<20} {:<6} {}\n",
-            row.id, time_short, row.host_name, row.agent_name, row.action, detail, dur, ok
+            "{:<6} {:<26} {:<6} {:<10} {:<22} {:<15} {:<28} {:<6} {}\n",
+            row.id,
+            time_short,
+            ellipsis(&row.host_name, 6),
+            ellipsis(&row.agent_name, 10),
+            ellipsis(who, 22),
+            row.action,
+            ellipsis(shown_detail, 28),
+            dur,
+            ok
         ));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ellipsis, format_table, AuditRow};
+    use std::collections::HashMap;
+
+    fn row(agent: &str, detail: &str) -> AuditRow {
+        AuditRow {
+            id: 1,
+            timestamp: "2026-12-27T02:30:11+00:00".into(),
+            agent_name: agent.into(),
+            host_name: "tf001".into(),
+            session_name: "clum".into(),
+            pane_id: None,
+            operation_id: None,
+            action: "Exec".into(),
+            detail: detail.into(),
+            redacted: false,
+            output_summary: None,
+            success: true,
+            duration_ms: 920,
+            error_message: None,
+        }
+    }
+
+    #[test]
+    fn truncation_counts_characters_not_bytes() {
+        // The old byte slice `&detail[..17]` panicked when the cut landed
+        // inside a multi-byte character — reachable as soon as a label or a
+        // command contained CJK.
+        assert_eq!(ellipsis("密码密码密码密码", 5), "密码密码…");
+        assert_eq!(ellipsis("密码", 5), "密码");
+        for width in 1..40 {
+            let _ = ellipsis("auth=api_key 张三（运维） systemctl restart nginx", width);
+        }
+    }
+
+    #[test]
+    fn command_survives_the_auth_marker_in_detail() {
+        let out = format_table(
+            &[row("root", "auth=api_key systemctl restart nginx")],
+            &HashMap::new(),
+        );
+        assert!(out.contains("systemctl restart nginx"), "{out}");
+    }
+
+    #[test]
+    fn who_column_shows_the_label_and_agent_stays_the_key() {
+        let mut labels = HashMap::new();
+        labels.insert(
+            "wj3sVOBcuINLvG2VMekVQUhf".to_string(),
+            "clumuser@localhost".to_string(),
+        );
+        let out = format_table(
+            &[row(
+                "wj3sVOBcuINLvG2VMekVQUhf",
+                "auth=oauth systemctl restart nginx",
+            )],
+            &labels,
+        );
+        assert!(out.contains("WHO"), "{out}");
+        assert!(out.contains("clumuser@localhost"), "{out}");
+        assert!(out.contains("systemctl restart nginx"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn marker_is_kept_in_storage_and_json_but_not_in_the_table() {
+        // The marker is chain evidence: it must survive in the row and in the
+        // machine-readable output even though the table hides it for readability.
+        let db = super::super::AuditDb::open_in_memory().unwrap();
+        db.log(clum_core::types::AuditEvent {
+            event_id: uuid::Uuid::new_v4(),
+            timestamp: chrono::Utc::now(),
+            agent_name: "root".into(),
+            host_name: "tf001".into(),
+            session_name: "clum".into(),
+            pane_id: None,
+            operation_id: None,
+            action: clum_core::types::AuditAction::Exec,
+            detail: "auth=api_key df -h".into(),
+            redacted: false,
+            output_summary: None,
+            success: true,
+            duration_ms: 10,
+            error_message: None,
+        })
+        .await;
+        let params = super::QueryParams {
+            host: None,
+            action: None,
+            agent: None,
+            since: None,
+            until: None,
+            success: None,
+            limit: None,
+            host_names: None,
+        };
+        let table = db
+            .query(
+                super::QueryParams {
+                    host: None,
+                    action: None,
+                    agent: None,
+                    since: None,
+                    until: None,
+                    success: None,
+                    limit: None,
+                    host_names: None,
+                },
+                super::OutputFormat::Table,
+            )
+            .await
+            .unwrap();
+        assert!(table.contains("df -h"), "{table}");
+        assert!(!table.contains("auth=api_key"), "{table}");
+        let json = db.query(params, super::OutputFormat::Json).await.unwrap();
+        assert!(json.contains("auth=api_key df -h"), "{json}");
+    }
+
+    #[tokio::test]
+    async fn who_column_is_joined_from_the_principals_table() {
+        // End-to-end through the real query path: the label must come from
+        // `principals`, not from anything written into the audit row.
+        let db = super::super::AuditDb::open_in_memory().unwrap();
+        {
+            let conn = db.conn_ref().lock().unwrap();
+            conn.execute_batch(
+                "CREATE TABLE principals (id TEXT PRIMARY KEY, kind TEXT, name TEXT UNIQUE,
+                     status TEXT, created_at TEXT, display_name TEXT);
+                 INSERT INTO principals VALUES ('p1','api_key','ci','active','2026-01-01','发布机器人');",
+            )
+            .unwrap();
+        }
+        db.log(clum_core::types::AuditEvent {
+            event_id: uuid::Uuid::new_v4(),
+            timestamp: chrono::Utc::now(),
+            agent_name: "ci".into(),
+            host_name: "tf001".into(),
+            session_name: "clum".into(),
+            pane_id: None,
+            operation_id: None,
+            action: clum_core::types::AuditAction::Exec,
+            detail: "auth=api_key systemctl restart nginx".into(),
+            redacted: false,
+            output_summary: None,
+            success: true,
+            duration_ms: 920,
+            error_message: None,
+        })
+        .await;
+        let table = db
+            .query(
+                super::QueryParams {
+                    host: None,
+                    action: None,
+                    agent: None,
+                    since: None,
+                    until: None,
+                    success: None,
+                    limit: None,
+                    host_names: None,
+                },
+                super::OutputFormat::Table,
+            )
+            .await
+            .unwrap();
+        assert!(table.contains("发布机器人"), "{table}");
+        assert!(table.contains("systemctl restart nginx"), "{table}");
+        assert!(!table.contains("auth=api_key"), "{table}");
+        // The chain must still verify: nothing about the display path may
+        // alter what was stored.
+        assert!(db.verify_chain().await.unwrap().ok);
+    }
+
+    #[test]
+    fn unlabelled_principal_renders_a_dash_not_a_panic() {
+        let out = format_table(&[row("root", "auth=api_key df -h")], &HashMap::new());
+        assert!(out.contains("df -h"), "{out}");
+        assert!(out.contains('-'), "{out}");
+    }
 }

@@ -264,6 +264,15 @@ pub struct PrincipalInfo {
     pub display_name: Option<String>,
     pub created_at: String,
     pub roles: Vec<String>,
+    /// API-key group (`api_keys.group_name`). `None` for OAuth subjects, whose
+    /// powers come only from explicit bindings.
+    pub group: Option<String>,
+    /// `active` / `revoked` for API keys; `None` when the credential state is
+    /// not tracked here (OAuth tokens expire on their own).
+    pub status: Option<String>,
+    /// True when the roles shown are the pre-P0 legacy fallback rather than an
+    /// explicit binding — the key has not been materialised in `principals` yet.
+    pub legacy_fallback: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -648,6 +657,10 @@ impl PolicyStore {
     /// so it must never become the identity key. Creates the principal row when
     /// the subject has authenticated but has no role binding yet, which is what
     /// makes `principal list` useful before any grant exists.
+    ///
+    /// OAuth only: the IdP owns the label and re-reports it on every request.
+    /// An operator-set label goes through [`Self::set_display_name`] instead,
+    /// which this path must never overwrite.
     pub fn note_display_name(
         &self,
         kind: PrincipalKind,
@@ -685,6 +698,46 @@ impl PolicyStore {
         Ok(())
     }
 
+    /// Set an operator-chosen label, for either kind of principal.
+    ///
+    /// Separate from [`Self::note_display_name`] on purpose: that one records
+    /// what the IdP reports and runs on every authenticated request, so it must
+    /// stay idempotent and must never be the path an operator's label goes
+    /// through — the next request would overwrite it. An API key must already
+    /// exist (`agent add`); an OAuth subject is materialised on demand, exactly
+    /// as `bind_as` does, so a label can be set before the person's first login.
+    ///
+    /// Display only: authorization keeps keying on `name`.
+    pub fn set_display_name(
+        &self,
+        kind: PrincipalKind,
+        principal_name: &str,
+        display_name: &str,
+    ) -> Result<()> {
+        let display_name = display_name.trim();
+        if display_name.is_empty() {
+            anyhow::bail!("display name must not be empty");
+        }
+        let conn = self.db.lock();
+        let id = match kind {
+            PrincipalKind::ApiKey => ensure_principal(&conn, principal_name)?.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "unknown key '{principal_name}': create it with `clum-mcp agent add` first"
+                )
+            })?,
+            PrincipalKind::OAuth => insert_principal_of_kind(&conn, principal_name, kind)?
+                .ok_or_else(|| anyhow::anyhow!("could not materialise OAuth subject"))?,
+        };
+        conn.execute(
+            "UPDATE principals SET display_name = ?1 WHERE id = ?2",
+            params![display_name, id],
+        )?;
+        bump_revision(&conn)?;
+        drop(conn);
+        self.reload()?;
+        Ok(())
+    }
+
     /// Resolve a display label back to the subject it belongs to.
     ///
     /// Errors on ambiguity rather than guessing: two IdP accounts can share a
@@ -711,7 +764,12 @@ impl PolicyStore {
         }
     }
 
-    /// Every known principal with its label and current role bindings.
+    /// Every principal with its label, credential state and effective roles —
+    /// the single place to answer "who is this, and what may it do".
+    ///
+    /// Includes API keys that were never materialised in `principals`: they are
+    /// still usable through the legacy fallback, so hiding them would make the
+    /// listing lie about who has access. Their roles are marked as fallback.
     pub fn list_principals(&self) -> Result<Vec<PrincipalInfo>> {
         let snapshot = self.snapshot();
         let conn = self.db.lock();
@@ -726,16 +784,58 @@ impl PolicyStore {
                     display_name: row.get(2)?,
                     created_at: row.get(3)?,
                     roles: Vec::new(),
+                    group: None,
+                    status: None,
+                    legacy_fallback: false,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(rows
+        drop(stmt);
+
+        // Credential state lives in `api_keys`; join it in rather than making
+        // the operator cross-reference two listings.
+        let keys = api_key_states(&conn)?;
+        let mut out: Vec<PrincipalInfo> = rows
             .into_iter()
             .map(|mut p| {
                 p.roles = snapshot.bindings.get(&p.name).cloned().unwrap_or_default();
+                // Only an API key row may supply credential state. A name can
+                // exist in both tables (an IdP subject named like a key), and
+                // borrowing the key's group would misreport the OAuth subject.
+                if p.kind == PrincipalKind::ApiKey.as_str() {
+                    if let Some(key) = keys.get(&p.name) {
+                        p.group = key.group.clone();
+                        p.status = Some(key.status());
+                    }
+                }
                 p
             })
-            .collect())
+            .collect();
+
+        let known: HashSet<String> = out.iter().map(|p| p.name.clone()).collect();
+        for (name, key) in &keys {
+            if known.contains(name) {
+                continue;
+            }
+            // Same derivation as `migrate_legacy`, so the listing shows the
+            // role the key would get on its next materialisation.
+            let role = match &key.group {
+                Some(group) => format!("{LEGACY_GROUP_PREFIX}{group}"),
+                None => LEGACY_SUPERADMIN_ROLE.to_string(),
+            };
+            out.push(PrincipalInfo {
+                name: name.clone(),
+                kind: PrincipalKind::ApiKey.as_str().to_string(),
+                display_name: None,
+                created_at: key.created_at.clone(),
+                roles: vec![role],
+                group: key.group.clone(),
+                status: Some(key.status()),
+                legacy_fallback: true,
+            });
+        }
+        out.sort_by(|a, b| (&a.kind, &a.name).cmp(&(&b.kind, &b.name)));
+        Ok(out)
     }
 
     pub fn unbind(&self, principal_name: &str, role_name: &str) -> Result<bool> {
@@ -930,14 +1030,17 @@ fn ensure_role(conn: &Connection, name: &str, builtin: bool) -> Result<String> {
 /// Materialise a principal from `api_keys`. Returns `None` when the key does
 /// not exist (or the table has not been created yet).
 fn ensure_principal(conn: &Connection, name: &str) -> Result<Option<String>> {
-    if let Some(id) = conn
+    if let Some((id, kind)) = conn
         .query_row(
-            "SELECT id FROM principals WHERE name = ?1",
+            "SELECT id, kind FROM principals WHERE name = ?1",
             params![name],
-            |row| row.get::<_, String>(0),
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )
         .optional()?
     {
+        // Checked here too: this early return is the path most callers take, so
+        // guarding only the INSERT would leave the collision reachable.
+        refuse_kind_collision(name, PrincipalKind::ApiKey, &kind)?;
         return Ok(Some(id));
     }
     if !table_exists(conn, "api_keys")? {
@@ -970,16 +1073,73 @@ fn insert_principal_of_kind(
         params![id, kind.as_str(), name, chrono::Utc::now().to_rfc3339()],
     )?;
     if changed == 0 {
-        return conn
-            .query_row(
-                "SELECT id FROM principals WHERE name = ?1",
-                params![name],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(Into::into);
+        let (existing_id, existing_kind): (String, String) = conn.query_row(
+            "SELECT id, kind FROM principals WHERE name = ?1",
+            params![name],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        refuse_kind_collision(name, kind, &existing_kind)?;
+        return Ok(Some(existing_id));
     }
     Ok(Some(id))
+}
+
+/// Credential state of an API key, as shown alongside its principal row.
+struct KeyState {
+    group: Option<String>,
+    revoked: bool,
+    created_at: String,
+}
+
+impl KeyState {
+    fn status(&self) -> String {
+        if self.revoked { "revoked" } else { "active" }.to_string()
+    }
+}
+
+/// Latest credential state per API key name. `rotate` keeps old rows around, so
+/// the newest row is the one in use — the same "later rows win" rule
+/// `migrate_legacy` applies.
+fn api_key_states(conn: &Connection) -> Result<HashMap<String, KeyState>> {
+    let mut states = HashMap::new();
+    if !table_exists(conn, "api_keys")? {
+        return Ok(states);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT name, group_name, revoked_at, created_at FROM api_keys
+         ORDER BY created_at ASC, rowid ASC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            KeyState {
+                group: row.get::<_, Option<String>>(1)?.filter(|g| !g.is_empty()),
+                revoked: row.get::<_, Option<String>>(2)?.is_some(),
+                created_at: row.get(3)?,
+            },
+        ))
+    })?;
+    for row in rows {
+        let (name, state) = row?;
+        states.insert(name, state);
+    }
+    Ok(states)
+}
+
+/// `principals.name` is UNIQUE across kinds, and the policy snapshot indexes
+/// bindings by name alone. A name owned by another kind must therefore never be
+/// reused: an IdP that names subjects after usernames could mint `sub: "root"`
+/// and silently inherit the API key's bindings.
+fn refuse_kind_collision(name: &str, want: PrincipalKind, existing: &str) -> Result<()> {
+    if existing != want.as_str() {
+        anyhow::bail!(
+            "principal name '{name}' already belongs to a {existing} principal; \
+             refusing to reuse it as {} — the two would share role bindings. \
+             Rename the API key, or use a different identity provider subject",
+            want.as_str()
+        );
+    }
+    Ok(())
 }
 
 /// Seed the three documented builtin roles. `admin` carries a global grant;
@@ -2123,5 +2283,237 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn listing_shows_key_group_and_status_next_to_the_roles() {
+        let store = open_store(&[("root", None), ("ci", Some("dev"))]);
+        let rows = store.list_principals().unwrap();
+        let ci = rows.iter().find(|p| p.name == "ci").expect("present");
+        assert_eq!(ci.group.as_deref(), Some("dev"));
+        assert_eq!(ci.status.as_deref(), Some("active"));
+        assert_eq!(ci.roles, vec!["legacy-group:dev".to_string()]);
+        let root = rows.iter().find(|p| p.name == "root").expect("present");
+        assert_eq!(root.group, None);
+        assert_eq!(root.roles, vec![LEGACY_SUPERADMIN_ROLE.to_string()]);
+    }
+
+    #[test]
+    fn revoked_key_is_listed_as_revoked_not_hidden() {
+        let store = open_store(&[("old-ci", Some("dev"))]);
+        {
+            let conn = store.db.lock();
+            conn.execute(
+                "UPDATE api_keys SET revoked_at = '2026-12-01T00:00:00Z' WHERE name = 'old-ci'",
+                [],
+            )
+            .unwrap();
+        }
+        let row = store
+            .list_principals()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.name == "old-ci")
+            .expect("present");
+        assert_eq!(row.status.as_deref(), Some("revoked"));
+    }
+
+    #[test]
+    fn unmaterialised_key_is_listed_with_a_fallback_marker() {
+        let store = open_store(&[("root", None)]);
+        // A key added after the last open() is usable through the legacy
+        // fallback; omitting it would make the listing understate who has access.
+        {
+            let conn = store.db.lock();
+            conn.execute(
+                "INSERT INTO api_keys (id, name, key_hash, key_prefix, created_at, group_name)
+                 VALUES ('id-new', 'newcomer', 'h', 'p', '2026-02-01T00:00:00Z', 'staging')",
+                [],
+            )
+            .unwrap();
+        }
+        let row = store
+            .list_principals()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.name == "newcomer")
+            .expect("listed even before materialisation");
+        assert!(row.legacy_fallback);
+        assert_eq!(row.roles, vec!["legacy-group:staging".to_string()]);
+        assert_eq!(row.group.as_deref(), Some("staging"));
+    }
+
+    #[test]
+    fn oauth_subject_never_borrows_a_same_named_keys_group() {
+        // Both tables can hold the same name (an IdP that names subjects after
+        // usernames). Joining api_keys by name alone would report the key's
+        // group and status as if they belonged to the OAuth subject.
+        let store = open_store(&[("root", None)]);
+        store
+            .bind_as(PrincipalKind::OAuth, "alice", "admin")
+            .unwrap();
+        {
+            let conn = store.db.lock();
+            conn.execute(
+                "INSERT INTO api_keys (id, name, key_hash, key_prefix, created_at, group_name, revoked_at)
+                 VALUES ('id-alice', 'alice', 'h', 'p', '2026-01-02T00:00:00Z', 'dev', '2026-12-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        }
+        let row = store
+            .list_principals()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.name == "alice" && p.kind == "oauth")
+            .expect("present");
+        assert_eq!(row.group, None);
+        assert_eq!(row.status, None);
+    }
+
+    #[test]
+    fn oauth_subject_has_no_key_group_or_status() {
+        let store = open_store(&[("root", None)]);
+        store
+            .bind_as(PrincipalKind::OAuth, "idp-sub-list", "admin")
+            .unwrap();
+        let row = store
+            .list_principals()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.name == "idp-sub-list")
+            .expect("present");
+        assert_eq!(row.group, None);
+        assert_eq!(row.status, None);
+        assert!(!row.legacy_fallback);
+    }
+
+    #[test]
+    fn api_key_can_be_labelled_and_resolved_like_an_oauth_subject() {
+        let store = open_store(&[("omp-agent", Some("dev"))]);
+        store
+            .set_display_name(PrincipalKind::ApiKey, "omp-agent", "张三（运维）")
+            .unwrap();
+        let row = store
+            .list_principals()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.name == "omp-agent")
+            .expect("present");
+        assert_eq!(row.display_name.as_deref(), Some("张三（运维）"));
+        assert_eq!(
+            store.resolve_display_name("张三（运维）").unwrap(),
+            "omp-agent"
+        );
+    }
+
+    #[test]
+    fn labelling_a_key_never_changes_its_authorization() {
+        let store = open_store(&[("ci", Some("dev"))]);
+        let host = HostResource {
+            name: "tf001".into(),
+            group: Some("prod".into()),
+            ..HostResource::default()
+        };
+        let before = store.check("ci", Some("dev"), Capability::CommandExec, Some(&host));
+        store
+            .set_display_name(PrincipalKind::ApiKey, "ci", "发布机器人")
+            .unwrap();
+        let after = store.check("ci", Some("dev"), Capability::CommandExec, Some(&host));
+        assert_eq!(before.allowed, after.allowed);
+        assert_eq!(before.reason, after.reason);
+    }
+
+    #[test]
+    fn labelling_an_unknown_key_is_refused() {
+        let store = open_store(&[("root", None)]);
+        let err = store
+            .set_display_name(PrincipalKind::ApiKey, "never-created", "谁")
+            .unwrap_err();
+        assert!(err.to_string().contains("agent add"), "{err}");
+    }
+
+    #[test]
+    fn blank_display_name_is_refused() {
+        let store = open_store(&[("root", None)]);
+        for blank in ["", "   "] {
+            assert!(store
+                .set_display_name(PrincipalKind::ApiKey, "root", blank)
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn oauth_label_may_be_set_before_the_first_login() {
+        let store = open_store(&[("root", None)]);
+        // The IdP owns the identity, so there is nothing to create beforehand.
+        store
+            .set_display_name(
+                PrincipalKind::OAuth,
+                "sub-not-seen-yet",
+                "alice@example.com",
+            )
+            .unwrap();
+        assert_eq!(
+            store.resolve_display_name("alice@example.com").unwrap(),
+            "sub-not-seen-yet"
+        );
+        // Still default-deny: a label grants nothing.
+        assert!(
+            !store
+                .check_as(
+                    PrincipalKind::OAuth,
+                    "sub-not-seen-yet",
+                    None,
+                    Capability::HostRead,
+                    None
+                )
+                .allowed
+        );
+    }
+
+    #[test]
+    fn oauth_subject_cannot_take_over_an_api_key_name() {
+        let store = open_store(&[("root", None)]);
+        // An IdP that names subjects after usernames could mint sub="root".
+        // Reusing the row would hand it the key's legacy-superadmin binding.
+        let err = store
+            .bind_as(PrincipalKind::OAuth, "root", "admin")
+            .unwrap_err();
+        assert!(err.to_string().contains("already belongs to"), "{err}");
+        assert!(store
+            .set_display_name(PrincipalKind::OAuth, "root", "attacker@example.com")
+            .is_err());
+        // The key's own binding is untouched.
+        let roles = store
+            .list_principals()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.name == "root")
+            .expect("present")
+            .roles;
+        assert_eq!(roles, vec![LEGACY_SUPERADMIN_ROLE.to_string()]);
+    }
+
+    #[test]
+    fn api_key_cannot_take_over_an_oauth_subject_name() {
+        // `alice` exists only as an IdP subject; the api_keys row is unrelated.
+        let store = open_store(&[("root", None)]);
+        store
+            .bind_as(PrincipalKind::OAuth, "alice", "admin")
+            .expect("oauth subject materialised first");
+        {
+            let conn = store.db.lock();
+            conn.execute(
+                "INSERT INTO api_keys (id, name, key_hash, key_prefix, created_at, group_name)
+                 VALUES ('id-alice', 'alice', 'h', 'p', '2026-01-02T00:00:00Z', NULL)",
+                [],
+            )
+            .unwrap();
+        }
+        // The reverse direction must be refused too, or `role bind --key alice`
+        // would attach API-key semantics to the IdP's subject.
+        let err = store.bind("alice", "readonly").unwrap_err();
+        assert!(err.to_string().contains("already belongs to"), "{err}");
     }
 }

@@ -3,12 +3,21 @@
 ## [Unreleased]
 
 ### Added
+- **API key 也能有可读名，两类主体标识统一**：`principals.display_name` 此前只有 OAuth 主体会写，API key 恒为 NULL——而 key 名常是角色（`ci`、`omp-agent`）而非人，运维看不出是谁在用。新增 `clum-mcp principal set-display --key <name> --display "<label>"`（也支持 `--subject`），`agent add` 增加 `--display` 便捷转发。统一模型：`name` 是授权主键（OAuth 为 `sub`，API key 为 key 名），`display_name` 是可变的人可读标签，**其余字段一律不参与授权**。新增 `set_display_name` 而非复用 `note_display_name`：后者每请求以 IdP 为准覆盖，管理员标签若走那条路会被下次请求冲掉；两条路径互不覆盖，各有测试守住。
+- **`principal list` 成为「谁是谁 + 什么权限」的唯一入口**：左连接 `api_keys` 补 GROUP / STATUS（active / revoked），并列出**尚未 materialise 的 key**（标 `(fallback)`）——它们仍能通过旧 group 兜底使用，隐去会让列表低报实际有权者。`agent list` 保持凭据视角（前缀 / 轮换 / 最近使用）并增加 DISPLAY 列，末尾指向 `principal list` 看角色。
+- 新增 18 个测试（673 → 691 全通过）：policy 层 12 个（API key 打标签后可反查、打标签不改变任何授权判定、未知 key 与空标签被拒、OAuth 主体可在首次登录前预设标签且仍默认拒绝、两个方向的跨 kind 撞名均被拒且不污染既有绑定、列表显示分组/状态、已吊销 key 不被隐藏、未 materialise key 带 fallback 标记、OAuth 主体无 key 分组与状态、同名 key 存在时 OAuth 主体不借用其分组与状态）；审计表格 6 个（按字符而非字节截断、命令不被认证标记挤出视图、WHO 列显示可读名而 AGENT 保持主键、无标签渲染 `-`、标记保留在库与 JSON 但不在表格、走真实查询路径 join 出标签且哈希链仍校验通过）。
 - **OAuth 2.0 资源服务端认证（与 API key 并存）**：新增 `oauth:` 配置段与 `crates/clum-mcp/src/oauth.rs`，接入 `oauth-resource-server 0.5`（features `rustls-tls,axum,serde`）。默认关闭，不写该段行为与此前完全一致。双凭据顺序：先查 API key（本地 DB，无网络），再本地验签 JWT；两者都失败回 401 并附 RFC 6750 挑战（含 `resource_metadata`，MCP 客户端据此发现 IdP）。`/.well-known/oauth-protected-resource` 匿名可达，仅 OAuth 启用时挂载（`metadata_router(None)` 的 404 兜底会改变无关路径的 fallback 状态，实测会把 403 变 404，故加开关）。**时间参数全部可配**：`leeway_secs`（≤300）、`max_token_age_secs`（吊销窗口，≤30 天）、`fetch_timeout_secs`（1–60）、`jwks_refresh_interval_secs`（自建重读任务，补足库固定的小时间隔）。配置启动时读取一次，变更需重启；校验失败即启动失败，绝不静默退化为只认 key。
-- **OAuth 主体可读化（运维可用）**：`principals` 新增 `display_name` 列存 IdP 报来的 email/username，认证时记录（在授权判定**之前**，被拒主体同样可查）。新增 `clum-mcp principal list` 列出 sub / 可读名 / kind / 角色 / 创建时间；`role bind-oauth` 支持 `--user <可读名>` 反查 sub（重名报错要求 `--subject`，不猜测）；`role list` 的 bindings 显示 `可读名 (sub) → role`；审计 `detail` 变为 `auth=oauth user=<label>`。**授权主键仍是 `sub`**——可读名可变更，用它做主键会导致身份错配，故仅作显示与查找入口。`note_display_name` 幂等且仅在值变化时 bump revision（每请求都会调用，否则每次都会强制重载快照）。
+- **OAuth 主体可读化（运维可用）**：`principals` 新增 `display_name` 列存 IdP 报来的 email/username，认证时记录（在授权判定**之前**，被拒主体同样可查）。新增 `clum-mcp principal list` 列出 sub / 可读名 / kind / 角色 / 创建时间；`role bind-oauth` 支持 `--user <可读名>` 反查 sub（重名报错要求 `--subject`，不猜测）；`role list` 的 bindings 显示 `可读名 (sub) → role`；审计记录认证方式（见下方 Fixed：标签最终移入 WHO 列，不塞进 detail）。**授权主键仍是 `sub`**——可读名可变更，用它做主键会导致身份错配，故仅作显示与查找入口。`note_display_name` 幂等且仅在值变化时 bump revision（每请求都会调用，否则每次都会强制重载快照）。
 - **OAuth 主体管理与解释**：`clum-mcp role bind-oauth --subject <sub> --role <role>`（OAuth 主体按需 materialise，IdP 拥有身份，无需预先创建）；`policy explain --oauth` 按 OAuth 语义解释并打印 `kind`。
 - 新增 56 个测试（617 → 673 全通过）：policy 层 12 个（OAuth 主体无绑定拒绝、有 group hint 仍拒绝、显式绑定生效、unbind 不复活兜底、`bind_as` 两种 kind 语义、`check` 与 `check_as(ApiKey)` 逐组合等价；同一 sub 反复登录不产生重复主体、两个 sub 同可读名不合并）、oauth 配置 14 个（时间参数边界、HMAC/none 拒绝、非 loopback http 需显式 opt-in、未知配置键报错）、HTTP 层 19 个（用库 `testing` feature 的假 IdP 做**真实 RS256 签名**验证：令牌通过、过期、错 aud、错 iss、缺 scope 403、年龄窗口生效与关闭、HS256 伪造拒绝、元数据匿名可达、OAuth-only 拒绝 key、OAuth-only 不算 bootstrap、recordings 需绑定；自审修复的回归守卫：禁用块不得拒 key、禁用且无 key 仍保留 bootstrap、非 MCP 路径 403/401 语义保持、OAuth 启用后 bridge token 范围不被放宽）、刷新任务生命周期 2 个（弱引用释放后退出、持有期间持续运行）。
 
+### Fixed
+- **`principal list` 中 OAuth 主体错显 API key 的分组与状态**（端到端验证发现）：按 name join `api_keys` 时未校验 kind，而同一名字可以同时存在于两表（IdP 以用户名作 `sub` 时）。实测 OAuth 主体 `alice` 显示出 key 的 `GROUP=dev`。现只有 `kind='api_key'` 的行才取凭据状态。
+- **审计表格把命令整条挤出视图，且中文标签可致 panic**：`format_table` 按**字节**截断 `detail` 到 17（`&row.detail[..17]`）。上一批给 OAuth 加的 `auth=oauth user=<label> ` 前缀长度已超阈值，实测 `systemctl restart nginx` 这类危险操作的命令内容在表格中**完全不可见**，可读名也只剩一个字符；而字节切片落在 CJK 字符中间会直接 panic。现改为：① 截断按 `chars()` 计数；② 身份独立成 **WHO 列**（由 `principals` join，best-effort，表不存在时不影响读日志）；③ `detail` 前缀缩为最小认证标记 `auth=oauth` / `auth=api_key`（两类同构，API key 此前无标记），表格显示时剥去该标记，库与 `--format json` 中**原样保留**——它是哈希链内的证据，主体行日后被删仍能判断认证方式。
+- **会话 window 0 退出后重连/自动解析失败**：`clum` 会话在 window 0 的 shell 退出后仍保留 window 1/2，旧 `new_session` 只检查 `pane(0,0)` 报 `pane has no id`，CLI/MCP 自动解析也固定查询 window 0。现 `new_session` 跨窗口取最小存活 pane，仅无可存活 pane 才补窗口；bridge `list_window_panes` 省略 `window_index` 时优先 window 0、缺失则回退最小存活窗口；CLI/MCP 自动探测不再传 `window_index: 0`；raw 模式 `ProcessExited` 日志补 session、会话时长与距上次输出毫秒。
+
 ### Security
+- **主体名不得跨 kind 复用**：`principals.name` 全局 UNIQUE，而 policy snapshot 只按 name 索引绑定。若 IdP 以用户名作 `sub`（如 `sub: "root"`），`INSERT OR IGNORE` 会静默复用 API key 的行，使该 OAuth 主体**继承 key 的角色绑定**（可能是 legacy-superadmin）。`ensure_principal` 与 `insert_principal_of_kind` **两处**都校验 kind 后拒绝——只改 INSERT 会留下后门，因为多数调用者走的是 `ensure_principal` 的提前返回。
 - **`accept_static_bearer` 仅在 OAuth 启用时生效**（自审发现）：此前该字段被无条件读取，`oauth: {enabled: false, accept_static_bearer: false}` 会拒掉全部 API key，而 `auth_enabled()` 仍报「无认证」并让回环连接以 bootstrap 超管放行——配置语义与实际行为矛盾。现 `accept_api_keys = !oauth_enabled || accept_static_bearer`，OAuth 关闭时恒为 true。
 - **OAuth 主体绝不继承 API key 的 legacy 超管兜底**：新增 `PrincipalKind`（`ApiKey`/`OAuth`），`check_as`/`allows_all_as` 据此判定。原兜底把「未 materialise 且无 group」视为 superadmin，这只对本服务签发、记录在 `api_keys` 的 key 成立；OAuth 的 `sub` 由 IdP 命名且无 `api_keys` 行，若落入兜底则**任何能通过 IdP 认证的人都会成为超管**。三处收口：`policy.rs` 的 `legacy_fallback` 与 `allows_all` 分支、`call_tool` 的 missing-identity 判断（OAuth 启用即视为 auth enabled，不再仅看 key 表是否为空）。QUIC relay 同步：OAuth 启用且无 key 时拒绝连接而非给 loopback 放行。
 - **授权主键固定用 `sub`**：`principal_claims` 仅用于日志/审计显示。库文档明确 `principal` 取自哪个声明由配置决定，用它做主键会在改配置时造成身份错配。
@@ -21,17 +30,12 @@
 - **修正 `command_policy` 的错误注释**：`tools/mod.rs` 原称其由 `reload_config` 热更新，实际 `reload_config` 只重载 hosts/命令 KB/规则，从不写入该字段（仅测试代码写）。已改为「启动时读取，变更需重启」，与 OAuth 配置策略一致。
 - **`OAuthSettings` 手写 `Default`**：派生 Default 会把时长字段置 0、`accept_static_bearer` 置 false，导致程序内构造的配置与解析所得不一致（0 超时校验失败、false 会锁死全部 key）。
 - 文档同步：`config/server-config.yaml.example` 补完整 `oauth:` 段（含 IdP 前置条件与时间参数说明）；`clum-docs/authorization-model.md` 补 §4.1 主体类型与 §4.4 OAuth 认证边界（含吊销窗口、CLI relay 不支持 OAuth 的有意设计、不启用 per-tool scope 的理由）。
-
-### Removed
-- **`clum-cli term` 内置 opencode AI 面板**：`Ctrl+G` 面板、`@analyze`/`@clear`、`opencode serve` 进程生命周期与 `--opencode-dir` 参数整体移除；删除 `crates/clum-cli/src/ai/` 与 `tui/ai_panel.rs`，移除 `opencode-client-sdk`（及随之无用的 `futures`）依赖。AI 远程运维改由外部 MCP 客户端接入 clum-mcp；`term` 的 `Ctrl+G`/`Ctrl+L` 恢复透传远端。
-
-### Fixed
-- **会话 window 0 退出后重连/自动解析失败**：`clum` 会话在 window 0 的 shell 退出后仍保留 window 1/2，旧 `new_session` 只检查 `pane(0,0)` 报 `pane has no id`，CLI/MCP 自动解析也固定查询 window 0。现 `new_session` 跨窗口取最小存活 pane，仅无可存活 pane 才补窗口；bridge `list_window_panes` 省略 `window_index` 时优先 window 0、缺失则回退最小存活窗口；CLI/MCP 自动探测不再传 `window_index: 0`；raw 模式 `ProcessExited` 日志补 session、会话时长与距上次输出毫秒。
-
-### Changed
 - **SKILL §9 并发规则重写（同 pane 串行，跨 pane/主机可并发）**：原「MCP 工具调用必须串行」经双向复现证伪——2026-09-17 事故的 422 `Unexpected message, expect initialize request` 根因是**握手竞态**（rmcp 3.0.0 tower.rs 对 session-less 非 initialize 请求回 422，逐字复现），非并发本身；带 Mcp-Session-Id 的 9 并发在事故栈（0.18.0/rmcp 3.0.0）与当前栈（0.19.3/rmcp 3.12.1）均 9/9 成功（host_list 隔离实例实测）。服务端逐层核实为并发安全：rmcp worker 仅消息泵、handler 并发执行；call_tool 每请求克隆 ToolContext（身份字段 per-request 隔离，http_server.rs「identity fields are isolated」）；bridge 每条 QUIC bi-stream 独立 spawn；审计哈希链单连接 Mutex 覆盖 SELECT prev_hash→INSERT 全程（log.rs 不变量）并有 `test_concurrent_logs_keep_chain_unbroken`。新规则边界：同一 `(host, session, pane)` 写操作必须串行（键盘通道单一状态资源 + exec 状态门控 check-then-act，并发窗口可击穿 REFUSED_STATE）；省略 pane_id 的调用视为同 pane；同 pane 只读工具、跨 pane/主机、无状态工具可并发；握手完成前禁发调用；batch_* 定位由「绕过串行」改为「一次往返」效率优化。
 - **rmcp 3.10.0 → 3.12.1、parking_lot 0.12.5 → 0.13.0**：本地直接升版替代 Dependabot PR #8/#10 的整组更新（rmux-sdk 0.11 仍挂账单独适配）。全量 check/clippy/fmt/test 607 通过、cargo audit 无漏洞。
 - **axum-server 0.7.3 → 0.9.2**（替代 Dependabot PR #9）：features 改 `tls-rustls-ring` 显式选 ring provider；0.9 的 `from_tcp` 改返 `io::Result<Server>`，测试调用点补 `.unwrap()`（唯一代码适配）。`bind_rustls`/`RustlsConfig::from_pem_file` 签名不变。musl 交叉编译、全量 607 测试通过。行为变化：0.9 起 tls-rustls 恢复 TLS 1.2。
+
+### Removed
+- **`clum-cli term` 内置 opencode AI 面板**：`Ctrl+G` 面板、`@analyze`/`@clear`、`opencode serve` 进程生命周期与 `--opencode-dir` 参数整体移除；删除 `crates/clum-cli/src/ai/` 与 `tui/ai_panel.rs`，移除 `opencode-client-sdk`（及随之无用的 `futures`）依赖。AI 远程运维改由外部 MCP 客户端接入 clum-mcp；`term` 的 `Ctrl+G`/`Ctrl+L` 恢复透传远端。
 
 ## [0.19.3] - 2026-12-09
 

@@ -213,6 +213,7 @@ clum 在命令规则引擎之前先做**角色能力判定**（`role → grant �
 | **CLI relay 同样受限** | `clum-cli term/forward/push/pull/list` 在连接建立时按 purpose 判定 capability；`replay` 的 HTTPS `/recordings` 也按 host + `recording:read` 判定。被拒绝时不要反复重连。主机名不存在时服务端返回 `host not found: <host>`（不再表现为 `connection lost / closed by peer: 0`） |
 | **两种认证方式** | 服务端可同时接受 API key 与 OAuth 令牌（`oauth:` 配置段，默认关闭）。OAuth 主体在管理员执行 `role bind-oauth` 绑定角色前**一律拒绝**，且不会继承 API key 的旧超管兜底。收到 `401` 且响应带 `WWW-Authenticate: Bearer resource_metadata=...` 时，说明该服务端启用了 OAuth，应由 MCP 客户端自行完成授权与刷新，**不要试图用 `exec` 去拿令牌或改配置** |
 | **`FORBIDDEN` 与 scope 无关** | OAuth 的 scope 只是入口门槛；能否操作某主机某工具仍由 role/grant 决定。缺权限时向用户说明所需 capability 与目标主机，不要尝试换 scope 或换令牌绕过 |
+| **查「谁是谁」用 `principal list`** | 该命令是主体身份的唯一入口：两类凭据（API key / OAuth）的可读名、分组、状态、有效角色一表看全。审计表格的 **WHO 列**显示可读名，**AGENT 列**是稳定主键（OAuth 为 `sub`）。二者都是 human channel 命令，Agent 只读不写 |
 
 ### paste_buffer 是危险操作
 

@@ -118,19 +118,51 @@ IdP 命名、没有 `api_keys` 行，若落入兜底则任何能通过 IdP 认�
 改配置不会影响授权。绑定命令：
 
 ```bash
-clum-mcp principal list                                    # 谁是谁：sub / 可读名 / 角色
+clum-mcp principal list                                    # 谁是谁 + 什么权限（唯一入口）
+clum-mcp principal set-display --key omp-agent --display "张三（运维）"
 clum-mcp role bind-oauth --subject <token-sub> --role oauth-operator
 clum-mcp role bind-oauth --user alice@example.com --role oauth-operator   # 按可读名
 clum-mcp policy explain --key <token-sub> --oauth --tool exec --host tf001
 ```
 
-**可读名与授权主键分离**：`principals.name` 存 `sub`（已签名、稳定），
-`principals.display_name` 存 IdP 报来的 email/username，**仅用于显示与查找**。
-账号改名不会移动绑定，也不会产生第二个身份；重名时报错要求用 `--subject`，
-绝不猜测。可读名在主体**首次认证调用后**记录（本服务不拉取 IdP 用户目录），
+#### 主体标识统一模型
+
+两类凭据填**同一张表**，字段语义一致，只是来源不同：
+
+| 字段 | OAuth | API key | 参与授权 |
+|---|---|---|---|
+| `name` | 令牌 `sub`（已签名、稳定） | key 名（`agent add` 时指定） | **是，唯一** |
+| `kind` | `oauth` | `api_key` | 是（隔离兜底） |
+| `display_name` | IdP 报来的 email/username，**自动** | 管理员填写，**手动** | 否 |
+
+三条不变式：
+
+1. **只有 `name` 参与授权**，其余全是展示。账号改名不会移动绑定，也不会产生第二个身份。
+2. **两类标签互不覆盖**：OAuth 走 `note_display_name`（每请求以 IdP 为准，幂等）；
+   管理员标签走 `set_display_name`（认证路径绝不覆盖）。给 OAuth 主体设手工标签会被
+   下次登录覆盖——要标注身份请在 IdP 侧改，或直接用 `--user` 绑定。
+3. **`name` 不跨 kind 复用**：`principals.name` 全局 UNIQUE 且 snapshot 只按 name 索引绑定。
+   若某 IdP 用用户名作 `sub`（如 `sub: "root"`），复用该行会让它继承 API key 的绑定。
+   `ensure_principal` 与 `insert_principal_of_kind` **两处**都校验 kind，冲突即报错。
+
+可读名在 OAuth 主体**首次认证调用后**记录（本服务不拉取 IdP 用户目录，也不调 userinfo），
 且记录发生在授权判定**之前**——被拒绝的主体同样可查，那正是需要它的时刻。
-`role list` 的 bindings 与审计 `detail`（`auth=oauth user=<label>`）都带可读名，
-而 `agent_name` 仍是 `sub`，保证审计主体标识稳定。
+重名时报错要求用 `--subject`，绝不猜测。
+
+> **claim 可得性依 IdP 而定**：`principal_claims` 按序取首个命中的声明。实测 Rauthy
+> 即使请求 `profile` scope，access token 里也**只有 `email`**，`preferred_username`
+> 与 `name` 仅存在于 userinfo 端点。clum 纯本地验签、不调 userinfo，故默认配置下
+> 实际生效的是 `email`。
+
+`principal list` 是「谁是谁 + 什么权限」的唯一入口：左连接 `api_keys` 补 GROUP/STATUS，
+未 materialise 的 key 也列出并标 `(fallback)`——它们仍能通过旧兜底使用，隐去会让列表
+低报实际有权者。`agent list` 保持凭据视角（前缀/轮换/最近使用），并显示 DISPLAY 列。
+
+**审计里身份与操作分列**：`agent_name` 仍是稳定主键（哈希链输入），可读名由
+`principals` join 进表格的 **WHO 列**。`detail` 只留最小认证标记
+（`auth=oauth` / `auth=api_key`），不再带 `user=<label>`——`detail` 同时承载命令，
+表格会截断，加标签前缀会把命令整条挤出视图（实测缺陷）。标记保留在库与
+`--format json` 中，即使主体行日后被删也能判断认证方式。
 
 ### 4.4 OAuth 认证边界
 
@@ -149,7 +181,7 @@ clum-mcp policy explain --key <token-sub> --oauth --tool exec --host tf001
 | `accept_static_bearer` | 仅在 OAuth **启用**时生效；关闭时恒接受 API key，避免禁用块意外锁死全部 key |
 | 拒绝语义 | `insufficient_scope` 在所有路径均为 403（不降级为 401，重新登录解决不了缺 scope）；其余为 401 + 挑战 |
 | stdio 模式 | 无 HTTP 面，`oauth.enabled=true` 被忽略并在启动时告警 |
-| 审计 | 认证方式写入 `detail`（`auth=oauth`），该字段已在哈希链内；不新增列以免破坏历史链 |
+| 审计 | 认证方式写入 `detail`（`auth=oauth`），该字段已在哈希链内；不新增列以免破坏历史链。可读名走表格 WHO 列，不塞进 `detail` |
 
 **不启用 per-tool scope**：库的 `mcp` feature 依赖 `AuthorizedToken` 扩展，静态 API key
 无 scope 会被一律拒绝，或需 `static_token_bypasses_scopes` 让 key 变成全权凭证——

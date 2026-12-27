@@ -672,7 +672,6 @@ mod tests {
                 .expect("open policy store"),
             principal_name: Arc::new(std::sync::Mutex::new(None)),
             principal_kind: Arc::new(std::sync::Mutex::new(crate::policy::PrincipalKind::ApiKey)),
-            principal_display: Arc::new(std::sync::Mutex::new(None)),
             recordings_dir: tmp.path().to_path_buf(),
             recording_keyring: Arc::new(
                 crate::recording_keyring::RecordingKeyring::load_or_create(

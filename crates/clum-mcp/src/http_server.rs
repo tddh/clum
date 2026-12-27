@@ -83,10 +83,6 @@ struct AuthIdentity {
     /// an OAuth subject can never inherit the API-key legacy superadmin
     /// fallback.
     kind: crate::policy::PrincipalKind,
-    /// Human-readable label from the IdP (email / username). Display only:
-    /// `name` stays the signed `sub` so authorization cannot be redirected by
-    /// renaming an account.
-    display_name: Option<String>,
 }
 
 /// Deploy artifacts downloadable with a bridge token / download token.
@@ -190,9 +186,6 @@ impl ServerHandler for ClumServer {
                     *ctx.agent_name.lock().unwrap_or_else(|e| e.into_inner()) = id.name.clone();
                     *ctx.caller_group.lock().unwrap_or_else(|e| e.into_inner()) = id.group.clone();
                     *ctx.principal_kind.lock().unwrap_or_else(|e| e.into_inner()) = id.kind;
-                    *ctx.principal_display
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = id.display_name;
                     *ctx.principal_name.lock().unwrap_or_else(|e| e.into_inner()) = Some(id.name);
                 }
                 None => {
@@ -346,8 +339,6 @@ async fn auth_middleware(
                         name: identity.name,
                         group: identity.group,
                         kind: crate::policy::PrincipalKind::ApiKey,
-                        // An API key name is already readable.
-                        display_name: None,
                     });
                     return next.run(request).await;
                 }
@@ -423,7 +414,6 @@ async fn auth_middleware(
                             // only from explicit role bindings.
                             group: None,
                             kind: crate::policy::PrincipalKind::OAuth,
-                            display_name: token.principal.clone(),
                         });
                         return next.run(request).await;
                     }
