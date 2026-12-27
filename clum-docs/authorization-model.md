@@ -122,6 +122,7 @@ clum-mcp principal list                                    # 谁是谁 + 什么�
 clum-mcp principal set-display --key omp-agent --display "张三（运维）"
 clum-mcp role bind-oauth --subject <token-sub> --role oauth-operator
 clum-mcp role bind-oauth --user alice@example.com --role oauth-operator   # 按可读名
+clum-mcp role unbind-oauth --subject <token-sub> --role oauth-operator    # 撤销其权限
 clum-mcp policy explain --key <token-sub> --oauth --tool exec --host tf001
 ```
 
@@ -141,9 +142,11 @@ clum-mcp policy explain --key <token-sub> --oauth --tool exec --host tf001
 2. **两类标签互不覆盖**：OAuth 走 `note_display_name`（每请求以 IdP 为准，幂等）；
    管理员标签走 `set_display_name`（认证路径绝不覆盖）。给 OAuth 主体设手工标签会被
    下次登录覆盖——要标注身份请在 IdP 侧改，或直接用 `--user` 绑定。
-3. **`name` 不跨 kind 复用**：`principals.name` 全局 UNIQUE 且 snapshot 只按 name 索引绑定。
-   若某 IdP 用用户名作 `sub`（如 `sub: "root"`），复用该行会让它继承 API key 的绑定。
-   `ensure_principal` 与 `insert_principal_of_kind` **两处**都校验 kind，冲突即报错。
+3. **`name` 不跨 kind 复用，操作也不跨 kind 生效**：`principals.name` 全局 UNIQUE 且
+   snapshot 只按 name 索引绑定。若某 IdP 用用户名作 `sub`（如 `sub: "root"`），复用该行
+   会让它继承 API key 的绑定。`ensure_principal`、`insert_principal_of_kind`、`unbind_as`
+   **三处**都校验 kind，冲突即报错。因此撤销 OAuth 主体权限必须用
+   `role unbind-oauth`，`role unbind --key` 只作用于 API key。
 
 可读名在 OAuth 主体**首次认证调用后**记录（本服务不拉取 IdP 用户目录，也不调 userinfo），
 且记录发生在授权判定**之前**——被拒绝的主体同样可查，那正是需要它的时刻。

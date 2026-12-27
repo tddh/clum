@@ -865,15 +865,34 @@ impl PolicyStore {
         Ok(out)
     }
 
+    /// Remove an API key's role binding.
     pub fn unbind(&self, principal_name: &str, role_name: &str) -> Result<bool> {
+        self.unbind_as(PrincipalKind::ApiKey, principal_name, role_name)
+    }
+
+    /// Remove a role binding, stating which kind of principal it belongs to.
+    ///
+    /// Kind-checked like `bind_as`: the name may belong to the other kind, and
+    /// unbinding it here would silently revoke that principal's access while
+    /// reporting success on an operation aimed at something else.
+    pub fn unbind_as(
+        &self,
+        kind: PrincipalKind,
+        principal_name: &str,
+        role_name: &str,
+    ) -> Result<bool> {
         let conn = self.db.lock();
         let principal_id: Option<String> = conn
             .query_row(
-                "SELECT id FROM principals WHERE name = ?1",
+                "SELECT id, kind FROM principals WHERE name = ?1",
                 params![principal_name],
-                |row| row.get(0),
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
             )
-            .optional()?;
+            .optional()?
+            .map(|(id, existing)| {
+                refuse_kind_collision(principal_name, kind, &existing).map(|_| id)
+            })
+            .transpose()?;
         let Some(principal_id) = principal_id else {
             return Ok(false);
         };
@@ -1154,15 +1173,19 @@ fn api_key_states(conn: &Connection) -> Result<HashMap<String, KeyState>> {
 }
 
 /// `principals.name` is UNIQUE across kinds, and the policy snapshot indexes
-/// bindings by name alone. A name owned by another kind must therefore never be
-/// reused: an IdP that names subjects after usernames could mint `sub: "root"`
-/// and silently inherit the API key's bindings.
+/// bindings by name alone. An operation aimed at one kind must therefore never
+/// touch a name owned by the other: an IdP that names subjects after usernames
+/// could mint `sub: "root"` and inherit the API key's bindings, and
+/// `role unbind --key <name>` could silently revoke an OAuth subject's access.
 fn refuse_kind_collision(name: &str, want: PrincipalKind, existing: &str) -> Result<()> {
     if existing != want.as_str() {
+        let remedy = match want {
+            PrincipalKind::ApiKey => "use `role …-oauth` for an OAuth subject",
+            PrincipalKind::OAuth => "use `role bind --key` / `agent …` for an API key",
+        };
         anyhow::bail!(
-            "principal name '{name}' already belongs to a {existing} principal; \
-             refusing to reuse it as {} — the two would share role bindings. \
-             Rename the API key, or use a different identity provider subject",
+            "principal '{name}' is a {existing} principal, not {} — they would share role \
+             bindings; {remedy}. See `clum-mcp principal list`",
             want.as_str()
         );
     }
@@ -2089,7 +2112,9 @@ mod tests {
         store
             .bind_as(PrincipalKind::OAuth, "idp-sub-9", "oauth-op")
             .unwrap();
-        store.unbind("idp-sub-9", "oauth-op").unwrap();
+        store
+            .unbind_as(PrincipalKind::OAuth, "idp-sub-9", "oauth-op")
+            .unwrap();
         // Materialised with no bindings: denied, and it must NOT fall back.
         assert!(
             !store
@@ -2424,6 +2449,42 @@ mod tests {
     }
 
     #[test]
+    fn unbind_key_cannot_revoke_an_oauth_subjects_role() {
+        // `role unbind --key alice` used to silently strip the IdP subject's
+        // binding and report success on a key operation.
+        let store = open_store(&[("root", None)]);
+        store
+            .bind_as(PrincipalKind::OAuth, "alice", "admin")
+            .unwrap();
+        let err = store.unbind("alice", "admin").unwrap_err();
+        assert!(err.to_string().contains("is a oauth principal"), "{err}");
+        // The subject keeps its role.
+        assert!(store.allows_all_as(PrincipalKind::OAuth, "alice", None, Capability::HostRead));
+        // The proper entry point works.
+        assert!(store
+            .unbind_as(PrincipalKind::OAuth, "alice", "admin")
+            .unwrap());
+        assert!(!store.allows_all_as(PrincipalKind::OAuth, "alice", None, Capability::HostRead));
+    }
+
+    #[test]
+    fn unbind_oauth_cannot_revoke_an_api_keys_role() {
+        let store = open_store(&[("ci", Some("dev"))]);
+        let err = store
+            .unbind_as(PrincipalKind::OAuth, "ci", "legacy-group:dev")
+            .unwrap_err();
+        assert!(err.to_string().contains("is a api_key principal"), "{err}");
+        let roles = store
+            .list_principals()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.name == "ci")
+            .expect("present")
+            .roles;
+        assert_eq!(roles, vec!["legacy-group:dev".to_string()]);
+    }
+
+    #[test]
     fn label_resolution_can_be_restricted_to_one_kind() {
         // A label an operator gave a key must not be handed to `bind-oauth`:
         // the kind collision would then blame the key's name instead of the
@@ -2566,7 +2627,7 @@ mod tests {
         let err = store
             .bind_as(PrincipalKind::OAuth, "root", "admin")
             .unwrap_err();
-        assert!(err.to_string().contains("already belongs to"), "{err}");
+        assert!(err.to_string().contains("is a api_key principal"), "{err}");
         assert!(store
             .set_display_name(PrincipalKind::OAuth, "root", "attacker@example.com")
             .is_err());
@@ -2600,6 +2661,6 @@ mod tests {
         // The reverse direction must be refused too, or `role bind --key alice`
         // would attach API-key semantics to the IdP's subject.
         let err = store.bind("alice", "readonly").unwrap_err();
-        assert!(err.to_string().contains("already belongs to"), "{err}");
+        assert!(err.to_string().contains("is a oauth principal"), "{err}");
     }
 }

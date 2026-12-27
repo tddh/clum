@@ -86,6 +86,19 @@ enum RoleCommand {
         #[arg(long)]
         role: String,
     },
+    /// Remove a role binding from an OAuth subject.
+    ///
+    /// Without a binding an OAuth subject is denied, so this is how its access
+    /// is revoked. `--subject` takes the token's `sub`; `--user` takes the
+    /// IdP-reported label (ambiguous labels are rejected).
+    UnbindOauth {
+        #[arg(long = "subject", conflicts_with = "user")]
+        subject: Option<String>,
+        #[arg(long = "user", conflicts_with = "subject")]
+        user: Option<String>,
+        #[arg(long)]
+        role: String,
+    },
 }
 
 pub async fn run_role_command(args: &[String]) -> Result<()> {
@@ -216,6 +229,30 @@ pub async fn run_role_command(args: &[String]) -> Result<()> {
             log_change(&db_path, detail).await?;
             println!(
                 "{} '{key}' ✕ '{role}'",
+                if changed {
+                    "Unbound"
+                } else {
+                    "No such binding:"
+                }
+            );
+        }
+        RoleCommand::UnbindOauth {
+            subject,
+            user,
+            role,
+        } => {
+            let subject = match (subject, user) {
+                (Some(s), _) => s,
+                (None, Some(u)) => {
+                    policy.resolve_display_name(Some(crate::policy::PrincipalKind::OAuth), &u)?
+                }
+                (None, None) => anyhow::bail!("specify --subject <sub> or --user <label>"),
+            };
+            let changed = policy.unbind_as(crate::policy::PrincipalKind::OAuth, &subject, &role)?;
+            let detail = format!("policy: role unbind-oauth subject={subject} role={role}");
+            log_change(&db_path, detail).await?;
+            println!(
+                "{} oauth subject '{subject}' ✕ '{role}'",
                 if changed {
                     "Unbound"
                 } else {
