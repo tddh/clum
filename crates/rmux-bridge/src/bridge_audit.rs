@@ -148,7 +148,7 @@ impl BridgeAuditDb {
                 sql.push_str(&conditions.join(" AND "));
             }
             sql.push_str(" ORDER BY timestamp DESC LIMIT ?");
-            params.push(Box::new(limit));
+            params.push(Box::new(limit as i64));
 
             let param_refs: Vec<&dyn rusqlite::types::ToSql> =
                 params.iter().map(|p| p.as_ref()).collect();
@@ -196,7 +196,7 @@ impl BridgeAuditDb {
             let conn = conn.blocking_lock();
 
             let (total, by_type) = if let Some(ref s) = since {
-                let total: u64 = conn.query_row(
+                let total: i64 = conn.query_row(
                     "SELECT COUNT(*) FROM connect_events WHERE timestamp >= ?1",
                     rusqlite::params![s],
                     |row| row.get(0),
@@ -205,7 +205,7 @@ impl BridgeAuditDb {
                     "SELECT event_type, COUNT(*) FROM connect_events WHERE timestamp >= ?1 GROUP BY event_type",
                 )?;
                 let rows = stmt.query_map(rusqlite::params![s], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
                 })?;
                 let mut map = serde_json::Map::new();
                 for row in rows {
@@ -214,7 +214,7 @@ impl BridgeAuditDb {
                 }
                 (total, map)
             } else {
-                let total: u64 = conn.query_row(
+                let total: i64 = conn.query_row(
                     "SELECT COUNT(*) FROM connect_events",
                     [],
                     |row| row.get(0),
@@ -223,7 +223,7 @@ impl BridgeAuditDb {
                     "SELECT event_type, COUNT(*) FROM connect_events GROUP BY event_type",
                 )?;
                 let rows = stmt.query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
                 })?;
                 let mut map = serde_json::Map::new();
                 for row in rows {
@@ -233,7 +233,7 @@ impl BridgeAuditDb {
                 (total, map)
             };
 
-            Ok((total, by_type))
+            Ok((total as u64, by_type))
         })
         .await
         .context("stats task panicked")?

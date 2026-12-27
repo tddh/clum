@@ -24,7 +24,7 @@ anyhow.workspace = true
 chrono = "0.4"
 uuid = { version = "1", features = ["v4", "v7"] }
 dirs = "7"
-rusqlite = { version = "0.31", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 regex.workspace = true
 glob = "0.3"
 parking_lot.workspace = true
