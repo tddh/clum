@@ -147,12 +147,23 @@ session_create(host, session_name="clum")  // 幂等：已存在则复用并返�
 - ✅ 用户明确说了主机名、会话名、命令等完整信息
 - ✅ 上下文中已经明确
 
-### 9. MCP 工具调用必须串行
+### 9. 并发规则：同 pane 串行，跨 pane / 跨主机可并发
 
-不要在一条消息里**并发**调用多个 clum MCP 工具。HTTP 传输（Streamable HTTP）下并发请求会返回
-`Unexpected message, expect initialize request`，导致部分调用失败（实测 9 个并发 `session_create` 有 5 个失败）。
+服务端按并发设计（无状态工具 9 并发实测全部通过；请求身份、审计哈希链、QUIC 流均按并发隔离）。并发的真实边界是 **pane**：
 
-需要批量操作多台主机时，请用**单个工具内置的批量能力**：`batch_exec`、`batch_send_keys`、`batch_upload`、`batch_download`、`deploy_bridge` —— 而不是并发发起多个单机工具调用。
+| 场景 | 并发 |
+|------|------|
+| 同一 `(host, session_name, pane_id)` 的**写操作**（exec / send_keys / send_text / paste_buffer / shell_command / respawn_pane / broadcast_keys 等） | ❌ 必须串行 |
+| 多个**省略 `pane_id`** 的调用（自动探测会解析到同一 pane） | ❌ 必须串行（视为同 pane） |
+| 同一 pane 的只读工具（capture_pane / find_pane_text / stream_pane / wait_*） | ✅ 安全；与长任务并发监控是正常形态 |
+| 同主机不同 pane、不同主机 | ✅ 可并发 |
+| 无状态工具（host_list / host_filter / audit_query / list_recordings / search_recordings / reload_config 等） | ✅ 可并发 |
+
+**为什么同 pane 写操作必须串行**：pane 的键盘通道是单一状态资源。`exec` 依赖「注入 marker+命令+sentinel → 独占等待自己的 sentinel」；并发注入会交叉污染输出捕获、在字节级穿插打断命令行。且 exec 的 terminal_state 门控是**先检查后注入**——并发窗口会把命令注进刚打开的 vim/less，击穿 REFUSED_STATE 防线。
+
+**握手前禁发**：initialize 握手完成前不要发起任何工具调用。历史事故（2026-09-17）：并发请求在握手完成前发出，未携带会话 id 的调用被旧版 rmcp 以 422 `Unexpected message, expect initialize request` 拒绝（5/9 失败）。根因是**握手竞态，不是并发本身**。
+
+跨多台主机的批量操作优先用**单个工具内置的批量能力**：`batch_exec`、`batch_send_keys`、`batch_upload`、`batch_download`、`deploy_bridge` —— 一次往返完成多主机分发，省 token 也省时延。
 
 ### 10. 禁止在交互 pane 中裸跑 `set -e`
 
