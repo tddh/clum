@@ -34,6 +34,12 @@
 - **授权主键固定用 `sub`**：`principal_claims` 仅用于日志/审计显示。库文档明确 `principal` 取自哪个声明由配置决定，用它做主键会在改配置时造成身份错配。
 
 ### Changed
+- **依赖升级（第二批，替代 Dependabot PR #12/#14/#15/#17/#19 与 #20 的多数项）**：
+  - **patch/minor 组**：tokio 1.53.3→1.54.2、tokio-rustls 0.26.4→0.26.6、serde 1.0.229→1.0.230、quinn 0.11.11→0.11.12、clap 4.6.4→4.6.7、rustls-pki-types 1.15.1→1.16.0、anyhow、regex、futures、libc、tracing-subscriber。零代码改动。`serde` 升级消除 3 条 yanked 警告（`cargo audit` 警告 8→5）；`tokio-rustls` 0.26.6 修 0.26.5 批量读优化**吞掉传输错误**的缺陷，改为缓冲并向调用方传播。
+  - **sha2 0.10→0.11、hkdf 0.12→0.13**（RustCrypto 换代，`digest` 0.10→0.11）：clum 的 `Digest`/`Sha256`/`Hkdf` 用法完全兼容，**零代码改动**。因 sha2 是审计哈希链的算法实现、hkdf 用于录制密钥派生，按 INVARIANTS §8 要求做了链等价性验收：对生产审计库副本用升级前后两个二进制分别 `audit verify`，**chain head 逐字节一致**；录制加密 11 项测试全通过（key_id 稳定性、错误密钥拒绝、篡改检测）。
+  - **rcgen 0.13.2→0.14.12**（dev-dependency）：唯一 breaking 是 `CertifiedKey.key_pair` 更名 `signing_key`，改 `registry.rs` 与 `quic_server.rs` 各 1 处测试证书生成。
+  - **CI Actions**：`dtolnay/rust-toolchain` SHA 更新（6 处，仅新增 1.100.1 支持，项目显式钉 `toolchain: 1.99.1` 不受影响）；`softprops/action-gh-release` 3.0.5→3.1.0（发布前校验资产 ID/大小/SHA-256、拒绝无法确证的替换、限制并发替换数）。**前置条件已核实**：3.1.0 要求资产名唯一，release 上传的三个资产名互不相同且无 glob 重叠。
+  - **`rustls` 0.23.46→0.23.49 本批不含**：该版把 `ring::default_provider` 与 `ClientConfig::builder` 标为 deprecated（理由：**ring provider 不支持后量子算法**），`-D warnings` 下会打断 clippy 门禁（`clum-core/src/quic.rs` 两处）。推荐替代 `aws-lc-rs` 是 C/汇编库，musl 静态交叉编译需另行验证，故单独立项。
 - **依赖升级：rmcp 3.12.1 → 3.17.0、rusqlite 0.31 → 0.44**（bundled SQLite 3.45.0 → 3.55.0）。rmcp 侧**零代码改动**：旧协议（2025-06-18）握手、68 工具面、无 `arguments` 的调用形态均实测不变；新增对 `2026-07-28` 客户端的 `_meta` 强制校验（规范要求，不影响现有客户端）。收益含 SSE 按 `Last-Event-ID` 精确重放、SSE 错误遵循 retry 策略、会话关闭前等 worker 退出、拒绝重复 `Mcp-Session-Id` 头、取消写入不再阻塞请求超时。rusqlite 侧唯一 breaking 是 `usize`/`u64` 的 `ToSql`/`FromSql` 实现被移除，改动集中在 `rmux-bridge/src/bridge_audit.rs`（`LIMIT` 与 `COUNT` 改用 `i64`，对外签名与 JSON 输出不变）；clum-mcp 零代码改动。**组件影响面**：clum-mcp（两者）、rmux-bridge（仅 rusqlite）；clum-cli / clum-core / clum-command-kb 直接与间接依赖均为 0。QUIC 协议与注册握手未变，故**旧 bridge 兼容新 Server**，可先升 Server 再逐台升 bridge。
 - **移除 `.cargo/audit.toml` 对 RUSTSEC-2026-0459 的忽略**：该公告（libsqlite3-sys 经 bundled SQLite 的本地信息泄露）随 libsqlite3-sys 0.28 → 0.41 已修复，撤忽略后 `cargo audit` 仍 0 漏洞。RUSTSEC-2026-0620（curve25519-dalek AVX-512 后端）仍保留忽略——该后端要求 nightly，项目钉 stable。
 - **INVARIANTS §8 补「升级 SQLite 时的强制复验」**：`bundled` 使 SQLite 随 rusqlite 换代，而哈希链的两条安全结论依赖 SQLite 具体行为，故每次升级须重跑 TEXT affinity 与链等价性（升级前后两个二进制对同一库副本 `audit verify`，要求 chain head 逐字节一致）。本次已按此验过。

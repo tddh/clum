@@ -954,7 +954,7 @@ mod tests {
     #[tokio::test]
     async fn reject_agent_connection_delivers_ack_before_closing() {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into());
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
         let server_config =
             quinn::ServerConfig::with_single_cert(vec![cert.cert.der().clone()], key).unwrap();
         let mut roots = rustls::RootCertStore::empty();
