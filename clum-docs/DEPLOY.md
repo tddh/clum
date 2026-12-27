@@ -306,6 +306,33 @@ clum-mcp agent revoke tddh     # 吊销
 
 主机的 group 在 `hosts.yaml` 的 `group` 字段或 `bridge add --group` 时指定。组内 Key 看不到组外主机的存在。
 
+**OAuth 认证（可选，与 API Key 并存）**：
+
+在 `server-config.yaml` 增加 `oauth:` 段即可启用，API Key 行为不变。**配置启动时读取一次，变更需重启**。完整可配项见 `config/server-config.yaml.example`。
+
+IdP 前置条件（缺一不可）：
+
+| 要求 | 说明 |
+|------|------|
+| 发放 **JWT** access token | 不透明令牌一律拒绝（无 RFC 7662 introspection）。多数 IdP 默认发不透明令牌，需改设置 |
+| **非对称签名** | RS256/ES256/EdDSA 等；HS256 与 `none` 被拒（资源服务端不得持有共享密钥） |
+| 动态客户端注册 或 RFC 7592 | 供会自行注册的 MCP 客户端（如 CodeBuddy）使用；否则需在 IdP 后台手工建应用 |
+| clum 能访问 IdP 的 JWKS | issuer 地址必须是 **clum 服务端**可达的地址，不是浏览器的 localhost |
+
+常见 IdP 的默认值差异：Rauthy 默认即 JWT，支持动态注册与 CIMD；Keycloak 默认 JWT + 动态注册；**飞连默认 Opaque + HS256，必须在应用「认证配置」里改成 JWT + RS256**，且不支持动态注册。
+
+启用后需先绑定角色，OAuth 主体才有权限（默认拒绝，且**绝不继承 API Key 的 legacy 超管兜底**）：
+
+```bash
+clum-mcp role grant oauth-operator --group dev --actions host:read,command:exec
+clum-mcp role bind-oauth --subject <token-sub> --role oauth-operator
+clum-mcp policy explain --key <token-sub> --oauth --tool exec --host tf001
+```
+
+时间参数：`max_token_age_secs` 是**吊销窗口**——IdP 停用账号后令牌在过期前仍可用，设此值可压缩窗口（客户端收 401 自动刷新，登录频率不变）。clum 无法延长令牌寿命（`exp` 已签名）。
+
+**CLI relay 仍用 API Key**：relay 是长连接字节流，无法在短寿命 JWT 过期时重新认证，这是有意设计。
+
 **Bridge 认证**：
 
 Bridge 使用静态 token 认证，通过常数时间比较（防时序攻击）。

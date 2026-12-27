@@ -64,6 +64,31 @@ pub(crate) async fn audit_flagged(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
+    // Record how the caller authenticated inside `detail`, which is already
+    // part of the audit hash chain. A separate column would change the chain
+    // input and invalidate every historical entry's hash.
+    let kind = *ctx.principal_kind.lock().unwrap_or_else(|e| e.into_inner());
+    let detail = if kind == crate::policy::PrincipalKind::OAuth {
+        // `agent_name` stays the opaque `sub` (stable identity); the readable
+        // label rides along in detail so an operator can tell who acted.
+        let who = ctx
+            .principal_display
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let prefix = match who {
+            Some(label) if !label.is_empty() => format!("auth=oauth user={label}"),
+            _ => "auth=oauth".to_string(),
+        };
+        if detail.is_empty() {
+            prefix
+        } else {
+            format!("{prefix} {detail}")
+        }
+    } else {
+        detail.to_string()
+    };
+    let detail = detail.as_str();
     let event = AuditEvent {
         event_id: Uuid::new_v4(),
         timestamp: Utc::now(),

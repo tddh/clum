@@ -37,3 +37,12 @@ rmcp = { version = "=3.12.1", features = ["server", "transport-streamable-http-s
 axum = "0.8"
 shell-words = "1.1"
 parking_lot = "0.13"
+# OAuth 2.0 resource-server 半边：JWT/JWKS 本地验签 + RFC 9728 元数据 + RFC 6750 挑战。
+# 不启用 `mcp` feature：它的 per-tool scope 依赖 AuthorizedToken 扩展，静态 API key
+# 无 scope 会被一律拒绝（或需 static_token_bypasses_scopes 变成全权 key），与 clum
+# 「API key 分角色 + OAuth 并存」冲突。工具级授权仍由 policy 的 capability+selector 判定。
+oauth-resource-server = { version = "0.5", default-features = false, features = [
+    "rustls-tls",
+    "axum",
+    "serde",
+] }

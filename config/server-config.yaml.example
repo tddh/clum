@@ -61,3 +61,65 @@ token_ttl_hours: 24
 # bridges:
 #   - hostname: tf01
 #     token: "8f3a..."
+
+# ─── OAuth 2.0 authentication (optional) ───
+# Absent or `enabled: false` keeps the server API-key-only: behaviour is exactly
+# as before OAuth existed. Read ONCE at startup — changes require a restart
+# (`reload_config` reloads hosts / command KB / rules, never OAuth).
+#
+# Two credential kinds coexist: API keys this server minted, and OAuth access
+# tokens from an external IdP. A scope is an entry gate only; what a caller may
+# actually do is still decided by role bindings (`clum-mcp role ...`).
+#
+# IdP prerequisites:
+#   * must issue **JWT** access tokens (opaque tokens are refused — there is no
+#     RFC 7662 introspection);
+#   * must sign asymmetrically (RS256/ES256/EdDSA...; HS256 and `none` are
+#     refused, a resource server must never hold a shared secret);
+#   * for MCP clients that self-register (e.g. CodeBuddy), the IdP needs dynamic
+#     client registration or RFC 7592 client metadata documents.
+#
+# oauth:
+#   enabled: true
+#   # Copy byte-exactly from <issuer>/.well-known/openid-configuration,
+#   # trailing slash included.
+#   issuer: "https://idp.example.com/"
+#   # jwks_uri: null                      # null = discover from issuer metadata
+#   audience: "https://clum.example.com:9788/mcp"
+#   resource: "https://clum.example.com:9788/mcp"
+#   required_scope: "clum"
+#   algorithms: ["RS256"]
+#   # Turn on when the IdP emits `typ: at+jwt` (Rauthy, Authelia, Kanidm): stops
+#   # an ID token for the same client being replayed as an access token.
+#   require_at_jwt: true
+#
+#   # ── Time settings ──
+#   leeway_secs: 60                       # clock skew, max 300
+#   # Revocation window: refuse tokens whose `iat` is older than this, whatever
+#   # `exp` the IdP stamped. clum cannot EXTEND a token's life (exp is signed),
+#   # only shorten acceptance. A refused client gets 401 and refreshes, so login
+#   # frequency is unchanged. null = follow the IdP lifetime alone.
+#   # Note: shorter than the IdP lifetime causes periodic 401-then-refresh; to
+#   # avoid those, shorten the IdP's access_token_lifetime to match instead.
+#   max_token_age_secs: null              # e.g. 600 for a 10-minute window
+#   fetch_timeout_secs: 10                # JWKS/discovery fetch, 1–60
+#   jwks_refresh_interval_secs: 3600      # clum's own periodic JWKS re-read
+#
+#   # ── Identity ──
+#   # Display only (logs/audit). The authorization key is ALWAYS the token's
+#   # `sub`, which is signed and stable.
+#   principal_claims: ["preferred_username", "email", "sub"]
+#   # allowed_client_ids: []              # empty = any client granted the audience
+#   # required_claims: {}                 # e.g. { groups: "clum-users" }
+#
+#   # ── Transport / migration ──
+#   # allow_insecure_http: false          # plain-http IdP on a non-loopback host;
+#   #                                     # only on an already-encrypted link
+#   # ca_cert: "/etc/clum/idp-ca.pem"     # extra TLS root for a private CA
+#   accept_static_bearer: true            # false = OAuth-only, REJECTS all API keys
+#
+# Bind an OAuth subject before it can do anything (it is default-deny and never
+# inherits the API-key legacy superadmin fallback):
+#   clum-mcp role grant oauth-operator --group dev --actions host:read,command:exec
+#   clum-mcp role bind-oauth --subject <token-sub> --role oauth-operator
+#   clum-mcp policy explain --key <token-sub> --oauth --tool exec --host tf001

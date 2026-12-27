@@ -30,11 +30,14 @@ pub const LEGACY_GROUP_PREFIX: &str = "legacy-group:";
 
 const POLICY_SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS principals (
-        id         TEXT PRIMARY KEY,
-        kind       TEXT NOT NULL,
-        name       TEXT NOT NULL UNIQUE,
-        status     TEXT NOT NULL DEFAULT 'active',
-        created_at TEXT NOT NULL
+        id           TEXT PRIMARY KEY,
+        kind         TEXT NOT NULL,
+        name         TEXT NOT NULL UNIQUE,
+        status       TEXT NOT NULL DEFAULT 'active',
+        created_at   TEXT NOT NULL,
+        -- Display-only label (IdP email / username). `name` stays the
+        -- authorization key: a label can change, the signed `sub` cannot.
+        display_name TEXT
     );
 
     CREATE TABLE IF NOT EXISTS roles (
@@ -216,6 +219,53 @@ pub struct Role {
     pub grants: Vec<Grant>,
 }
 
+/// How a principal proved its identity.
+///
+/// The legacy group / superadmin fallback is a compatibility shim for API keys
+/// created before the role model existed: an unmaterialised name with no group
+/// is treated as a superadmin key. That inference is only sound for API keys,
+/// which this server minted itself and recorded in `api_keys`. An OAuth subject
+/// is named by the identity provider, has no `api_keys` row, and must never
+/// reach that fallback — otherwise any user the IdP can authenticate would
+/// become a superadmin. OAuth principals are therefore default-deny until an
+/// operator binds a role to them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PrincipalKind {
+    /// A server-minted API key (the only kind today).
+    #[default]
+    ApiKey,
+    /// An OAuth access token subject (`sub`). Never eligible for legacy fallback.
+    OAuth,
+}
+
+impl PrincipalKind {
+    /// Value stored in `principals.kind`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ApiKey => "api_key",
+            Self::OAuth => "oauth",
+        }
+    }
+
+    /// True when an unmaterialised principal of this kind may fall back to the
+    /// pre-P0 group rules. Only API keys may.
+    pub fn allows_legacy_fallback(self) -> bool {
+        matches!(self, Self::ApiKey)
+    }
+}
+
+/// One row of `principal list`. `name` is the authorization key (an API key
+/// name, or an IdP `sub`); `display_name` is a label for humans and may be absent
+/// until the subject has made an authenticated call.
+#[derive(Debug, Clone)]
+pub struct PrincipalInfo {
+    pub name: String,
+    pub kind: String,
+    pub display_name: Option<String>,
+    pub created_at: String,
+    pub roles: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct PolicySnapshot {
     pub revision: u64,
@@ -223,7 +273,7 @@ pub struct PolicySnapshot {
     /// Principal name → role names.
     pub bindings: HashMap<String, Vec<String>>,
     /// Principals that have been materialised. A name absent here still falls
-    /// back to the legacy group rules.
+    /// back to the legacy group rules — but only for [`PrincipalKind::ApiKey`].
     pub known_principals: HashSet<String>,
 }
 
@@ -266,6 +316,10 @@ impl PolicyStore {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(POLICY_SCHEMA)
             .context("create policy schema")?;
+        // Display-only label for OAuth subjects, whose `name` is an opaque IdP
+        // `sub`. Kept out of the audit hash chain (that covers audit_events, not
+        // principals), so a plain ADD COLUMN is safe on an existing database.
+        let _ = conn.execute_batch("ALTER TABLE principals ADD COLUMN display_name TEXT;");
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
 
         seed_builtin_roles(&conn)?;
@@ -324,9 +378,34 @@ impl PolicyStore {
         }
     }
 
-    /// Evaluate one capability for one principal.
+    /// Evaluate one capability for an API-key principal.
+    ///
+    /// Unmaterialised names fall back to the pre-P0 group rules; see
+    /// [`Self::check_as`] for why that is API-key-only.
     pub fn check(
         &self,
+        principal: &str,
+        group_hint: Option<&str>,
+        capability: Capability,
+        host: Option<&HostResource>,
+    ) -> PolicyDecision {
+        self.check_as(
+            PrincipalKind::ApiKey,
+            principal,
+            group_hint,
+            capability,
+            host,
+        )
+    }
+
+    /// Evaluate one capability, stating how the principal authenticated.
+    ///
+    /// Only [`PrincipalKind::ApiKey`] may reach the legacy group fallback. An
+    /// OAuth subject with no role binding is denied, never treated as a
+    /// superadmin.
+    pub fn check_as(
+        &self,
+        kind: PrincipalKind,
         principal: &str,
         group_hint: Option<&str>,
         capability: Capability,
@@ -354,6 +433,19 @@ impl PolicyStore {
                     capability: cap.to_string(),
                     matched: Vec::new(),
                     reason: format!("principal '{principal}' has no role bindings"),
+                };
+            }
+            None if !kind.allows_legacy_fallback() => {
+                return PolicyDecision {
+                    allowed: false,
+                    require_approval: false,
+                    capability: cap.to_string(),
+                    matched: Vec::new(),
+                    reason: format!(
+                        "{} principal '{principal}' has no role bindings; \
+                         bind a role before it can act",
+                        kind.as_str()
+                    ),
                 };
             }
             None => return legacy_fallback(principal, group_hint, capability, host),
@@ -504,12 +596,31 @@ impl PolicyStore {
     }
 
     pub fn bind(&self, principal_name: &str, role_name: &str) -> Result<bool> {
+        self.bind_as(PrincipalKind::ApiKey, principal_name, role_name)
+    }
+
+    /// Bind a role to a principal of the given kind.
+    ///
+    /// An API key must already exist (`agent add`). An OAuth subject is
+    /// materialised on demand: the IdP owns the identity, so there is nothing
+    /// for this server to create beforehand — but until a role is bound it is
+    /// denied, never treated as a legacy superadmin.
+    pub fn bind_as(
+        &self,
+        kind: PrincipalKind,
+        principal_name: &str,
+        role_name: &str,
+    ) -> Result<bool> {
         let conn = self.db.lock();
-        let principal_id = ensure_principal(&conn, principal_name)?.ok_or_else(|| {
-            anyhow::anyhow!(
-                "unknown key '{principal_name}': create it with `clum-mcp agent add` first"
-            )
-        })?;
+        let principal_id = match kind {
+            PrincipalKind::ApiKey => ensure_principal(&conn, principal_name)?.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "unknown key '{principal_name}': create it with `clum-mcp agent add` first"
+                )
+            })?,
+            PrincipalKind::OAuth => insert_principal_of_kind(&conn, principal_name, kind)?
+                .ok_or_else(|| anyhow::anyhow!("could not materialise OAuth subject"))?,
+        };
         let role_id: Option<String> = conn
             .query_row(
                 "SELECT id FROM roles WHERE name = ?1",
@@ -528,6 +639,103 @@ impl PolicyStore {
         drop(conn);
         self.reload()?;
         Ok(changed > 0)
+    }
+
+    /// Record the human-readable label an IdP reported for this subject.
+    ///
+    /// Display only — authorization always keys on `name` (the signed, stable
+    /// `sub`). A label may change when the person's email or username changes,
+    /// so it must never become the identity key. Creates the principal row when
+    /// the subject has authenticated but has no role binding yet, which is what
+    /// makes `principal list` useful before any grant exists.
+    pub fn note_display_name(
+        &self,
+        kind: PrincipalKind,
+        principal_name: &str,
+        display_name: &str,
+    ) -> Result<()> {
+        if display_name.is_empty() || display_name == principal_name {
+            return Ok(());
+        }
+        let conn = self.db.lock();
+        let id = match insert_principal_of_kind(&conn, principal_name, kind)? {
+            Some(id) => id,
+            None => return Ok(()),
+        };
+        // Only write when it actually changed: this runs on every request, and
+        // bumping the revision each time would force a snapshot reload per call.
+        let current: Option<String> = conn
+            .query_row(
+                "SELECT display_name FROM principals WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        if current.as_deref() == Some(display_name) {
+            return Ok(());
+        }
+        conn.execute(
+            "UPDATE principals SET display_name = ?1 WHERE id = ?2",
+            params![display_name, id],
+        )?;
+        bump_revision(&conn)?;
+        drop(conn);
+        self.reload()?;
+        Ok(())
+    }
+
+    /// Resolve a display label back to the subject it belongs to.
+    ///
+    /// Errors on ambiguity rather than guessing: two IdP accounts can share a
+    /// label (e.g. the same email in different realms), and binding the wrong
+    /// one would grant access to the wrong person.
+    pub fn resolve_display_name(&self, display_name: &str) -> Result<String> {
+        let conn = self.db.lock();
+        let mut stmt =
+            conn.prepare("SELECT name FROM principals WHERE display_name = ?1 ORDER BY name")?;
+        let names: Vec<String> = stmt
+            .query_map(params![display_name], |row| row.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        match names.len() {
+            0 => anyhow::bail!(
+                "no principal has display name '{display_name}' — it is recorded on first \
+                 authenticated call; use `clum-mcp principal list`, or bind by --subject"
+            ),
+            1 => Ok(names.into_iter().next().expect("len checked")),
+            _ => anyhow::bail!(
+                "display name '{display_name}' matches {} subjects ({}); bind by --subject",
+                names.len(),
+                names.join(", ")
+            ),
+        }
+    }
+
+    /// Every known principal with its label and current role bindings.
+    pub fn list_principals(&self) -> Result<Vec<PrincipalInfo>> {
+        let snapshot = self.snapshot();
+        let conn = self.db.lock();
+        let mut stmt = conn.prepare(
+            "SELECT name, kind, display_name, created_at FROM principals ORDER BY kind, name",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(PrincipalInfo {
+                    name: row.get(0)?,
+                    kind: row.get(1)?,
+                    display_name: row.get(2)?,
+                    created_at: row.get(3)?,
+                    roles: Vec::new(),
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows
+            .into_iter()
+            .map(|mut p| {
+                p.roles = snapshot.bindings.get(&p.name).cloned().unwrap_or_default();
+                p
+            })
+            .collect())
     }
 
     pub fn unbind(&self, principal_name: &str, role_name: &str) -> Result<bool> {
@@ -586,8 +794,12 @@ impl PolicyStore {
     /// True when a grant with `selector.all` authorizes the capability.
     /// Host-less tools use this to avoid restricting superadmin/admin to the
     /// currently registered host set (recordings may outlive host entries).
-    pub fn allows_all(
+    ///
+    /// The "no group means legacy superadmin" inference is API-key-only; an
+    /// OAuth subject needs an explicit `all` grant.
+    pub fn allows_all_as(
         &self,
+        kind: PrincipalKind,
         principal: &str,
         group_hint: Option<&str>,
         capability: Capability,
@@ -598,6 +810,7 @@ impl PolicyStore {
             Some(roles) if !roles.is_empty() => roles.clone(),
             Some(_) => return false,
             None if snapshot.known_principals.contains(principal) => return false,
+            None if !kind.allows_legacy_fallback() => return false,
             // Legacy superadmin (no group) is unrestricted.
             None => return group_hint.is_none(),
         };
@@ -742,11 +955,19 @@ fn ensure_principal(conn: &Connection, name: &str) -> Result<Option<String>> {
 }
 
 fn insert_principal(conn: &Connection, name: &str) -> Result<Option<String>> {
+    insert_principal_of_kind(conn, name, PrincipalKind::ApiKey)
+}
+
+fn insert_principal_of_kind(
+    conn: &Connection,
+    name: &str,
+    kind: PrincipalKind,
+) -> Result<Option<String>> {
     let id = uuid::Uuid::new_v4().to_string();
     let changed = conn.execute(
         "INSERT OR IGNORE INTO principals (id, kind, name, status, created_at)
-         VALUES (?1, 'api_key', ?2, 'active', ?3)",
-        params![id, name, chrono::Utc::now().to_rfc3339()],
+         VALUES (?1, ?2, ?3, 'active', ?4)",
+        params![id, kind.as_str(), name, chrono::Utc::now().to_rfc3339()],
     )?;
     if changed == 0 {
         return conn
@@ -1147,8 +1368,13 @@ mod tests {
     #[test]
     fn allows_all_matches_global_grants_only() {
         let store = open_store(&[("root", None), ("agent-dev", Some("dev"))]);
-        assert!(store.allows_all("root", None, Capability::CommandExec));
-        assert!(!store.allows_all("agent-dev", Some("dev"), Capability::CommandExec));
+        assert!(store.allows_all_as(PrincipalKind::ApiKey, "root", None, Capability::CommandExec));
+        assert!(!store.allows_all_as(
+            PrincipalKind::ApiKey,
+            "agent-dev",
+            Some("dev"),
+            Capability::CommandExec
+        ));
     }
 
     #[test]
@@ -1352,5 +1578,550 @@ mod tests {
             Some(&host("devhost", Some("dev"))),
         );
         assert!(decision.allowed);
+    }
+
+    // ── OAuth principals never inherit the API-key legacy fallback ────────
+    //
+    // The pre-P0 shim treats an unmaterialised name with no group as a
+    // superadmin key. That is only sound for keys this server minted. An OAuth
+    // `sub` is named by the IdP and has no `api_keys` row, so reaching the shim
+    // would make every authenticated IdP user a superadmin.
+
+    #[test]
+    fn oauth_subject_without_binding_is_denied_not_superadmin() {
+        let store = open_store(&[("root", None)]);
+        let prod = host("prodhost", Some("prod"));
+
+        // Same inputs an ungrouped API key would present — and that key IS a
+        // superadmin. The kind is the only difference.
+        assert!(
+            store
+                .check("root", None, Capability::CommandExec, Some(&prod))
+                .allowed
+        );
+        for capability in [
+            Capability::CommandExec,
+            Capability::HostRead,
+            Capability::FileWrite,
+            Capability::ConfigReload,
+        ] {
+            let decision = store.check_as(
+                PrincipalKind::OAuth,
+                "idp-subject-1",
+                None,
+                capability,
+                Some(&prod),
+            );
+            assert!(!decision.allowed, "{capability} must be denied");
+            assert!(!decision.require_approval);
+            assert!(decision.matched.is_empty());
+            assert!(
+                decision.reason.contains("oauth"),
+                "reason should name the principal kind: {}",
+                decision.reason
+            );
+        }
+    }
+
+    #[test]
+    fn oauth_subject_denied_without_host_context_too() {
+        let store = open_store(&[("root", None)]);
+        // Host-less tools take the `allows_all` path; it must not infer
+        // superadmin from "no group" for an OAuth subject either.
+        assert!(store.allows_all_as(PrincipalKind::ApiKey, "root", None, Capability::CommandExec));
+        assert!(!store.allows_all_as(
+            PrincipalKind::OAuth,
+            "idp-subject-1",
+            None,
+            Capability::CommandExec
+        ));
+        assert!(
+            !store
+                .check_as(
+                    PrincipalKind::OAuth,
+                    "idp-subject-1",
+                    None,
+                    Capability::RecordingRead,
+                    None,
+                )
+                .allowed
+        );
+    }
+
+    #[test]
+    fn oauth_subject_with_group_hint_still_denied() {
+        let store = open_store(&[("agent-dev", Some("dev"))]);
+        let dev = host("devhost", Some("dev"));
+        // A group hint must not grant the legacy group powers to an OAuth
+        // subject: only an explicit binding may.
+        assert!(
+            store
+                .check(
+                    "agent-dev",
+                    Some("dev"),
+                    Capability::CommandExec,
+                    Some(&dev)
+                )
+                .allowed
+        );
+        assert!(
+            !store
+                .check_as(
+                    PrincipalKind::OAuth,
+                    "idp-subject-1",
+                    Some("dev"),
+                    Capability::CommandExec,
+                    Some(&dev),
+                )
+                .allowed
+        );
+    }
+
+    #[test]
+    fn oauth_subject_with_explicit_binding_is_allowed() {
+        let store = open_store(&[("root", None)]);
+        let dev = host("devhost", Some("dev"));
+        let prod = host("prodhost", Some("prod"));
+
+        // Materialise the OAuth subject and bind a scoped role, exactly as the
+        // operator CLI will do once the OAuth auth path lands.
+        {
+            let conn = store.db.lock();
+            conn.execute(
+                "INSERT INTO principals (id, kind, name, status, created_at)
+                 VALUES ('p-oauth', 'oauth', 'idp-subject-1', 'active', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        }
+        store
+            .grant(
+                "oauth-operator",
+                "host",
+                &Selector::for_group("dev"),
+                &[Capability::HostRead, Capability::CommandExec],
+                false,
+            )
+            .unwrap();
+        {
+            let conn = store.db.lock();
+            let role_id: String = conn
+                .query_row(
+                    "SELECT id FROM roles WHERE name = 'oauth-operator'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            conn.execute(
+                "INSERT INTO bindings (principal_id, role_id) VALUES ('p-oauth', ?1)",
+                params![role_id],
+            )
+            .unwrap();
+            bump_revision(&conn).unwrap();
+        }
+        store.reload().unwrap();
+
+        assert!(
+            store
+                .check_as(
+                    PrincipalKind::OAuth,
+                    "idp-subject-1",
+                    None,
+                    Capability::CommandExec,
+                    Some(&dev),
+                )
+                .allowed
+        );
+        // The binding is scoped: another group stays denied.
+        assert!(
+            !store
+                .check_as(
+                    PrincipalKind::OAuth,
+                    "idp-subject-1",
+                    None,
+                    Capability::CommandExec,
+                    Some(&prod),
+                )
+                .allowed
+        );
+        // And it grants nothing beyond its actions.
+        assert!(
+            !store
+                .check_as(
+                    PrincipalKind::OAuth,
+                    "idp-subject-1",
+                    None,
+                    Capability::ConfigReload,
+                    None,
+                )
+                .allowed
+        );
+    }
+
+    #[test]
+    fn materialised_oauth_subject_without_bindings_is_denied() {
+        let store = open_store(&[("root", None)]);
+        {
+            let conn = store.db.lock();
+            conn.execute(
+                "INSERT INTO principals (id, kind, name, status, created_at)
+                 VALUES ('p-oauth', 'oauth', 'idp-subject-1', 'active', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            bump_revision(&conn).unwrap();
+        }
+        store.reload().unwrap();
+        let decision = store.check_as(
+            PrincipalKind::OAuth,
+            "idp-subject-1",
+            None,
+            Capability::CommandExec,
+            Some(&host("devhost", Some("dev"))),
+        );
+        assert!(!decision.allowed);
+        assert!(decision.reason.contains("no role bindings"));
+    }
+
+    #[test]
+    fn api_key_default_check_matches_explicit_api_key_kind() {
+        let store = open_store(&[("root", None), ("agent-dev", Some("dev"))]);
+        let dev = host("devhost", Some("dev"));
+        let prod = host("prodhost", Some("prod"));
+        // `check` is the API-key shorthand; it must stay byte-for-byte
+        // equivalent to passing the kind explicitly.
+        for (principal, group) in [("root", None), ("agent-dev", Some("dev"))] {
+            for capability in [
+                Capability::CommandExec,
+                Capability::HostRead,
+                Capability::ConfigReload,
+                Capability::PolicyWrite,
+            ] {
+                for resource in [None, Some(&dev), Some(&prod)] {
+                    assert_eq!(
+                        store.check(principal, group, capability, resource).allowed,
+                        store
+                            .check_as(
+                                PrincipalKind::ApiKey,
+                                principal,
+                                group,
+                                capability,
+                                resource,
+                            )
+                            .allowed,
+                        "{principal} {capability} {resource:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn principal_kind_legacy_fallback_is_api_key_only() {
+        assert!(PrincipalKind::ApiKey.allows_legacy_fallback());
+        assert!(!PrincipalKind::OAuth.allows_legacy_fallback());
+        assert_eq!(PrincipalKind::ApiKey.as_str(), "api_key");
+        assert_eq!(PrincipalKind::OAuth.as_str(), "oauth");
+        assert_eq!(PrincipalKind::default(), PrincipalKind::ApiKey);
+    }
+
+    #[test]
+    fn bind_as_materialises_oauth_subject_on_demand() {
+        let store = open_store(&[("root", None)]);
+        let dev = host("devhost", Some("dev"));
+        store
+            .grant(
+                "oauth-op",
+                "host",
+                &Selector::for_group("dev"),
+                &[Capability::CommandExec],
+                false,
+            )
+            .unwrap();
+        // No `api_keys` row exists for this subject — binding must still work,
+        // because the IdP owns the identity.
+        assert!(store
+            .bind_as(PrincipalKind::OAuth, "idp-sub-9", "oauth-op")
+            .unwrap());
+        assert!(
+            store
+                .check_as(
+                    PrincipalKind::OAuth,
+                    "idp-sub-9",
+                    None,
+                    Capability::CommandExec,
+                    Some(&dev)
+                )
+                .allowed
+        );
+        // Recorded with the right kind, so a later audit/explain can tell.
+        let kind: String = store
+            .db
+            .lock()
+            .query_row(
+                "SELECT kind FROM principals WHERE name = 'idp-sub-9'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kind, "oauth");
+    }
+
+    #[test]
+    fn bind_as_api_key_still_requires_existing_key() {
+        let store = open_store(&[("root", None)]);
+        store
+            .grant(
+                "some-role",
+                "host",
+                &Selector::global(),
+                &[Capability::HostRead],
+                false,
+            )
+            .unwrap();
+        let err = store
+            .bind_as(PrincipalKind::ApiKey, "never-created", "some-role")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("agent add"), "{err}");
+    }
+
+    #[test]
+    fn unbind_removes_oauth_powers_without_legacy_resurrection() {
+        let store = open_store(&[("root", None)]);
+        let dev = host("devhost", Some("dev"));
+        store
+            .grant(
+                "oauth-op",
+                "host",
+                &Selector::for_group("dev"),
+                &[Capability::CommandExec],
+                false,
+            )
+            .unwrap();
+        store
+            .bind_as(PrincipalKind::OAuth, "idp-sub-9", "oauth-op")
+            .unwrap();
+        store.unbind("idp-sub-9", "oauth-op").unwrap();
+        // Materialised with no bindings: denied, and it must NOT fall back.
+        assert!(
+            !store
+                .check_as(
+                    PrincipalKind::OAuth,
+                    "idp-sub-9",
+                    None,
+                    Capability::CommandExec,
+                    Some(&dev)
+                )
+                .allowed
+        );
+    }
+
+    // ── Display names: readable labels without weakening the identity key ──
+
+    #[test]
+    fn display_name_is_recorded_without_granting_anything() {
+        let store = open_store(&[("root", None)]);
+        store
+            .note_display_name(PrincipalKind::OAuth, "idp-sub-x", "alice@example.com")
+            .unwrap();
+        // The label creates the principal row so it can be listed, but a
+        // materialised principal with no bindings must still be denied.
+        let dev = host("devhost", Some("dev"));
+        assert!(
+            !store
+                .check_as(
+                    PrincipalKind::OAuth,
+                    "idp-sub-x",
+                    None,
+                    Capability::CommandExec,
+                    Some(&dev)
+                )
+                .allowed
+        );
+        let rows = store.list_principals().unwrap();
+        let row = rows.iter().find(|p| p.name == "idp-sub-x").expect("listed");
+        assert_eq!(row.display_name.as_deref(), Some("alice@example.com"));
+        assert_eq!(row.kind, "oauth");
+        assert!(row.roles.is_empty());
+    }
+
+    #[test]
+    fn resolve_display_name_maps_back_to_subject() {
+        let store = open_store(&[("root", None)]);
+        store
+            .note_display_name(PrincipalKind::OAuth, "idp-sub-x", "alice@example.com")
+            .unwrap();
+        assert_eq!(
+            store.resolve_display_name("alice@example.com").unwrap(),
+            "idp-sub-x"
+        );
+        // Unknown label must not silently bind something.
+        assert!(store.resolve_display_name("nobody@example.com").is_err());
+    }
+
+    #[test]
+    fn ambiguous_display_name_is_rejected_not_guessed() {
+        let store = open_store(&[("root", None)]);
+        // Two IdP accounts can share a label (same email in different realms).
+        store
+            .note_display_name(PrincipalKind::OAuth, "sub-a", "shared@example.com")
+            .unwrap();
+        store
+            .note_display_name(PrincipalKind::OAuth, "sub-b", "shared@example.com")
+            .unwrap();
+        let err = store
+            .resolve_display_name("shared@example.com")
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("matches 2 subjects"), "{msg}");
+        assert!(msg.contains("--subject"), "{msg}");
+    }
+
+    #[test]
+    fn changing_display_name_does_not_move_the_binding() {
+        let store = open_store(&[("root", None)]);
+        let dev = host("devhost", Some("dev"));
+        store
+            .grant(
+                "oauth-op",
+                "host",
+                &Selector::for_group("dev"),
+                &[Capability::CommandExec],
+                false,
+            )
+            .unwrap();
+        store
+            .bind_as(PrincipalKind::OAuth, "idp-sub-x", "oauth-op")
+            .unwrap();
+        store
+            .note_display_name(PrincipalKind::OAuth, "idp-sub-x", "alice@old.example")
+            .unwrap();
+        // Renaming the account must not create a second identity nor lose power.
+        store
+            .note_display_name(PrincipalKind::OAuth, "idp-sub-x", "alice@new.example")
+            .unwrap();
+        assert!(
+            store
+                .check_as(
+                    PrincipalKind::OAuth,
+                    "idp-sub-x",
+                    None,
+                    Capability::CommandExec,
+                    Some(&dev)
+                )
+                .allowed
+        );
+        assert_eq!(
+            store.resolve_display_name("alice@new.example").unwrap(),
+            "idp-sub-x"
+        );
+        assert!(store.resolve_display_name("alice@old.example").is_err());
+        assert_eq!(
+            store
+                .list_principals()
+                .unwrap()
+                .iter()
+                .filter(|p| p.name == "idp-sub-x")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn note_display_name_is_idempotent_and_keeps_revision_stable() {
+        let store = open_store(&[("root", None)]);
+        store
+            .note_display_name(PrincipalKind::OAuth, "idp-sub-x", "alice@example.com")
+            .unwrap();
+        let rev = store.snapshot().revision;
+        // Called on every request: a repeat must not bump the revision, or every
+        // call would force a snapshot reload.
+        store
+            .note_display_name(PrincipalKind::OAuth, "idp-sub-x", "alice@example.com")
+            .unwrap();
+        assert_eq!(store.snapshot().revision, rev);
+    }
+
+    #[test]
+    fn empty_or_sub_equal_label_is_not_stored() {
+        let store = open_store(&[("root", None)]);
+        store
+            .note_display_name(PrincipalKind::OAuth, "idp-sub-x", "")
+            .unwrap();
+        store
+            .note_display_name(PrincipalKind::OAuth, "idp-sub-x", "idp-sub-x")
+            .unwrap();
+        // Nothing to show: no row should have been created just for a label.
+        assert!(!store
+            .list_principals()
+            .unwrap()
+            .iter()
+            .any(|p| p.name == "idp-sub-x"));
+    }
+
+    #[test]
+    fn repeated_logins_never_duplicate_the_principal() {
+        let store = open_store(&[("root", None)]);
+        // Every authenticated request calls this, so a user logging in many
+        // times (or just making many calls) must stay one row.
+        for _ in 0..25 {
+            store
+                .note_display_name(PrincipalKind::OAuth, "idp-sub-repeat", "carol@example.com")
+                .unwrap();
+        }
+        let rows = store.list_principals().unwrap();
+        assert_eq!(
+            rows.iter().filter(|p| p.name == "idp-sub-repeat").count(),
+            1,
+            "repeated logins created duplicate principals"
+        );
+        // Bindings must not multiply either.
+        store
+            .grant(
+                "oauth-op",
+                "host",
+                &Selector::global(),
+                &[Capability::HostRead],
+                false,
+            )
+            .unwrap();
+        for _ in 0..5 {
+            store
+                .bind_as(PrincipalKind::OAuth, "idp-sub-repeat", "oauth-op")
+                .unwrap();
+        }
+        let row = rows
+            .iter()
+            .find(|p| p.name == "idp-sub-repeat")
+            .expect("present");
+        assert_eq!(row.roles.len(), 0); // snapshot taken before the bind
+        let fresh = store
+            .list_principals()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.name == "idp-sub-repeat")
+            .expect("present");
+        assert_eq!(fresh.roles, vec!["oauth-op".to_string()]);
+    }
+
+    #[test]
+    fn same_label_from_two_subjects_stays_two_principals() {
+        let store = open_store(&[("root", None)]);
+        // Different people must not collapse into one row just because the IdP
+        // reports the same label for them.
+        store
+            .note_display_name(PrincipalKind::OAuth, "sub-1", "same@example.com")
+            .unwrap();
+        store
+            .note_display_name(PrincipalKind::OAuth, "sub-2", "same@example.com")
+            .unwrap();
+        let rows = store.list_principals().unwrap();
+        assert_eq!(
+            rows.iter()
+                .filter(|p| p.display_name.as_deref() == Some("same@example.com"))
+                .count(),
+            2
+        );
     }
 }

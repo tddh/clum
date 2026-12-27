@@ -36,6 +36,11 @@ pub struct QuicServerConfig {
     /// Shared registration/metadata store. Reused instead of opening a new
     /// SQLite connection (and re-running DDL) per relay connection.
     pub bridge_store: Arc<crate::bridge_store::BridgeStore>,
+    /// True when OAuth is enabled on the HTTP surface. The CLI relay itself
+    /// stays API-key-only (a long-lived byte stream cannot re-authenticate when
+    /// a short-lived JWT expires), but an OAuth-enabled server must not treat an
+    /// empty key table as a bootstrap free pass.
+    pub oauth_enabled: bool,
 }
 
 pub(crate) async fn refresh_bridge_state(
@@ -157,6 +162,7 @@ pub async fn run_quic_server(
         let policy = Arc::clone(&config.policy);
         let bridge_store = Arc::clone(&config.bridge_store);
         let keyring = Arc::clone(&config.recording_keyring);
+        let oauth_enabled = config.oauth_enabled;
         tokio::spawn(async move {
             if let Err(e) = handle_connection(
                 connecting,
@@ -172,6 +178,7 @@ pub async fn run_quic_server(
                 keyring,
                 policy,
                 bridge_store,
+                oauth_enabled,
             )
             .await
             {
@@ -198,6 +205,7 @@ async fn handle_connection(
     keyring: Arc<crate::recording_keyring::RecordingKeyring>,
     policy: Arc<crate::policy::PolicyStore>,
     bridge_store: Arc<crate::bridge_store::BridgeStore>,
+    oauth_enabled: bool,
 ) -> anyhow::Result<()> {
     let conn = connecting.await?;
     let remote_addr = conn.remote_address();
@@ -239,6 +247,7 @@ async fn handle_connection(
                 host_groups,
                 policy,
                 bridge_store,
+                oauth_enabled,
             )
             .await
         }
@@ -511,6 +520,7 @@ async fn handle_agent_connection(
     host_groups: Arc<tokio::sync::RwLock<HashMap<String, String>>>,
     policy: Arc<crate::policy::PolicyStore>,
     bridge_store: Arc<crate::bridge_store::BridgeStore>,
+    oauth_enabled: bool,
 ) -> anyhow::Result<()> {
     // Validate API key if auth is enabled
     let mut agent_name = "unknown".to_string();
@@ -520,6 +530,17 @@ async fn handle_agent_connection(
         Some(store) => store.is_empty().await,
         None => true,
     };
+    // OAuth being enabled means the server requires credentials even with an
+    // empty key table; the bootstrap shim below must not apply then.
+    if store_empty && oauth_enabled {
+        reject_agent_connection(
+            &conn,
+            &mut send,
+            "this server authenticates via OAuth on the MCP endpoint; the CLI relay requires an API key — create one with 'clum-mcp agent add <name>' on the server host",
+        )
+        .await?;
+        anyhow::bail!("agent relay refused: OAuth-enabled server has no API keys ({remote_addr})");
+    }
     if !store_empty {
         let store = api_key_store
             .as_ref()

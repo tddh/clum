@@ -36,6 +36,8 @@
 | 命令分类依赖 KB 准确性 | `command:read` 只放行显式白名单，误判方向为拒绝 | 持续维护 |
 | 审计写失败 fail-open | 审计不是强制门 | 已知债务 |
 | 无人工审批通道 | permissive 放行 / strict 拒绝；命令规则仅作防误操作护栏 | 2026-10 决策 |
+| OAuth 令牌吊销窗口 | 本地验签不查吊销：IdP 停用账号后令牌在 `exp` 前仍可用。用 `oauth.max_token_age_secs` 压缩窗口 | 已知边界，见 §4.4 |
+| CLI relay 不支持 OAuth | relay 是长连接字节流，无法在短寿命 JWT 过期时重新认证；继续用 API key | 有意设计 |
 
 ### 1.3 核心矛盾
 
@@ -96,14 +98,62 @@ flowchart TD
 
 ### 4.1 主体
 
-当前只有 API key。`principals` 表保存稳定标识：
+两种认证方式并存：**API key**（本服务签发）与 **OAuth access token**（外部 IdP 签发）。
+`principals.kind` 区分二者，`principals` 表保存稳定标识：
 
 ```text
 principals(id, kind='api_key', name UNIQUE, status, created_at)
 ```
 
-`ApiKeyStore` 负责认证；`PolicyStore` 负责授权。运行期新建、尚未 materialise 的 key
-走 `legacy_fallback`，行为与旧 group 规则一致。
+`ApiKeyStore` 负责 API key 认证；`oauth` 模块负责 JWT 校验；`PolicyStore` 负责授权。
+运行期新建、尚未 materialise 的 **API key** 走 `legacy_fallback`，行为与旧 group 规则一致。
+
+**OAuth 主体绝不进入 `legacy_fallback`**。该兜底把「未 materialise 且无 group」视为
+superadmin，这只对本服务自己签发、记录在 `api_keys` 里的 key 成立。OAuth 的 `sub` 由
+IdP 命名、没有 `api_keys` 行，若落入兜底则任何能通过 IdP 认证的人都会成为超管。
+因此 OAuth 主体在绑定角色前一律拒绝（`PrincipalKind::allows_legacy_fallback` 仅
+`ApiKey` 为真，`check_as` / `allows_all_as` 两处都据此判定）。
+
+授权主键固定用令牌的 `sub`（已签名、稳定）；`principal_claims` 只用于日志与审计显示，
+改配置不会影响授权。绑定命令：
+
+```bash
+clum-mcp principal list                                    # 谁是谁：sub / 可读名 / 角色
+clum-mcp role bind-oauth --subject <token-sub> --role oauth-operator
+clum-mcp role bind-oauth --user alice@example.com --role oauth-operator   # 按可读名
+clum-mcp policy explain --key <token-sub> --oauth --tool exec --host tf001
+```
+
+**可读名与授权主键分离**：`principals.name` 存 `sub`（已签名、稳定），
+`principals.display_name` 存 IdP 报来的 email/username，**仅用于显示与查找**。
+账号改名不会移动绑定，也不会产生第二个身份；重名时报错要求用 `--subject`，
+绝不猜测。可读名在主体**首次认证调用后**记录（本服务不拉取 IdP 用户目录），
+且记录发生在授权判定**之前**——被拒绝的主体同样可查，那正是需要它的时刻。
+`role list` 的 bindings 与审计 `detail`（`auth=oauth user=<label>`）都带可读名，
+而 `agent_name` 仍是 `sub`，保证审计主体标识稳定。
+
+### 4.4 OAuth 认证边界
+
+配置见 `config/server-config.yaml.example` 的 `oauth:` 段；**启动时读取一次，变更需重启**。
+
+| 事项 | 行为 |
+|---|---|
+| 验证方式 | 全程进程内：JWKS 缓存验签 + `iss`/`aud`/`exp`/`nbf`/`typ`/scope。**不逐请求访问 IdP** |
+| JWKS 获取 | 启动首拉；库自带每小时重读；未知 `kid` 触发重取（库限流 60s，因 `kid` 来自未验签头部）；另有 `jwks_refresh_interval_secs` 可配的自建重读 |
+| 令牌寿命 | 由 IdP 决定。clum **只能更严**（`exp` 已签名），`max_token_age_secs` 按 `iat` 拒绝过老令牌 |
+| 吊销窗口 | 不查吊销状态。停用账号后令牌仍可用至过期；用 `max_token_age_secs` 压缩（客户端收 401 自动刷新，登录频率不变） |
+| 过期与刷新 | clum 只回 401 + RFC 6750 挑战；刷新由客户端与 IdP 完成，clum 不持有 refresh token |
+| scope 与 capability | scope 是入口门槛；能否操作仍由 role/grant 判定，scope 不能替代绑定 |
+| 元数据 | `/.well-known/oauth-protected-resource` 匿名可达（客户端据此发现 IdP）；仅 OAuth 启用时挂载 |
+| 配置失败 | 启动失败，绝不静默退化为「只认 key」或「放行一切」 |
+| `accept_static_bearer` | 仅在 OAuth **启用**时生效；关闭时恒接受 API key，避免禁用块意外锁死全部 key |
+| 拒绝语义 | `insufficient_scope` 在所有路径均为 403（不降级为 401，重新登录解决不了缺 scope）；其余为 401 + 挑战 |
+| stdio 模式 | 无 HTTP 面，`oauth.enabled=true` 被忽略并在启动时告警 |
+| 审计 | 认证方式写入 `detail`（`auth=oauth`），该字段已在哈希链内；不新增列以免破坏历史链 |
+
+**不启用 per-tool scope**：库的 `mcp` feature 依赖 `AuthorizedToken` 扩展，静态 API key
+无 scope 会被一律拒绝，或需 `static_token_bypasses_scopes` 让 key 变成全权凭证——
+两者都与「API key 分角色 + OAuth 并存」冲突。工具级授权仍由 capability + selector 承担。
 
 ### 4.2 角色
 
@@ -200,7 +250,9 @@ deploy:bridge, config:reload, policy:write, usage:read
 
 ```text
 1. authenticate
-     API key → principal(name, group)
+     API key → principal(name, group)          kind=api_key
+     OAuth JWT → principal(sub), group=None    kind=oauth
+     （先试 API key：本地 DB 查询无网络开销；再本地验签 JWT）
 2. capability_check（默认拒绝）
      bindings → roles → grants
      selector.match(HostResource)

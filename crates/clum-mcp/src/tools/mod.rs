@@ -49,14 +49,20 @@ pub struct ToolContext {
     pub rules: Arc<std::sync::RwLock<clum_command_kb::RuleSet>>,
     /// 规则文件路径（启动时解析；reload_config 时按此路径重载）
     pub rules_path: PathBuf,
-    /// 命令裁决策略（permissive / strict）。`reload_config` 热更新。
+    /// 命令裁决策略（permissive / strict）。启动时从配置读取，变更需重启。
     pub command_policy: Arc<std::sync::RwLock<crate::server_config::CommandPolicy>>,
     /// Role-based policy snapshot (authorization-design.md P0).
     pub policy: Arc<crate::policy::PolicyStore>,
-    /// Authenticated API-key principal. `None` means "no API-key auth"
+    /// Authenticated principal. `None` means "no credential auth"
     /// (stdio mode or bootstrap loopback), which keeps the pre-P0 superadmin
     /// behaviour.
     pub principal_name: Arc<std::sync::Mutex<Option<String>>>,
+    /// How [`Self::principal_name`] authenticated. Per-request like the name;
+    /// an OAuth subject must never reach the API-key legacy fallback.
+    pub principal_kind: Arc<std::sync::Mutex<crate::policy::PrincipalKind>>,
+    /// IdP-supplied label for an OAuth subject, for audit readability only.
+    /// Authorization uses [`Self::principal_name`].
+    pub principal_display: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl Clone for ToolContext {
@@ -98,6 +104,18 @@ impl Clone for ToolContext {
             policy: Arc::clone(&self.policy),
             principal_name: Arc::new(std::sync::Mutex::new(
                 self.principal_name
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
+            )),
+            principal_kind: Arc::new(std::sync::Mutex::new(
+                *self
+                    .principal_kind
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            )),
+            principal_display: Arc::new(std::sync::Mutex::new(
+                self.principal_display
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clone(),
@@ -282,12 +300,13 @@ async fn allowed_host_names(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
+    let kind = *ctx.principal_kind.lock().unwrap_or_else(|e| e.into_inner());
 
     // An `all` grant (admin / legacy-superadmin) is unrestricted: enumerating
     // the registered hosts would hide recordings whose host entry was removed.
     if ctx
         .policy
-        .allows_all(&principal, caller_group.as_deref(), capability)
+        .allows_all_as(kind, &principal, caller_group.as_deref(), capability)
     {
         return None;
     }
@@ -320,7 +339,8 @@ async fn allowed_host_names(
     for resource in resources.values() {
         if ctx
             .policy
-            .check(
+            .check_as(
+                kind,
                 &principal,
                 caller_group.as_deref(),
                 capability,
@@ -373,6 +393,7 @@ async fn authorize(ctx: &ToolContext, tool_name: &str, args: &Value) -> Result<A
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
+    let kind = *ctx.principal_kind.lock().unwrap_or_else(|e| e.into_inner());
 
     let Some(base_capability) = crate::capability::capability_for_tool(tool_name) else {
         // `execute_tool` reports "unknown tool" right after this check; do not
@@ -399,9 +420,9 @@ async fn authorize(ctx: &ToolContext, tool_name: &str, args: &Value) -> Result<A
         let mut denied = false;
 
         if hosts.is_empty() {
-            let decision = ctx
-                .policy
-                .check(&principal, caller_group.as_deref(), capability, None);
+            let decision =
+                ctx.policy
+                    .check_as(kind, &principal, caller_group.as_deref(), capability, None);
             if !decision.allowed {
                 denied = true;
                 if first_denial.is_none() {
@@ -416,9 +437,13 @@ async fn authorize(ctx: &ToolContext, tool_name: &str, args: &Value) -> Result<A
             }
         } else {
             for host in &hosts {
-                let decision =
-                    ctx.policy
-                        .check(&principal, caller_group.as_deref(), capability, Some(host));
+                let decision = ctx.policy.check_as(
+                    kind,
+                    &principal,
+                    caller_group.as_deref(),
+                    capability,
+                    Some(host),
+                );
                 if !decision.allowed {
                     denied = true;
                     if first_denial.is_none() {
@@ -1114,6 +1139,8 @@ mod tests {
             policy: crate::policy::PolicyStore::open(&tmp.path().join("audit.db"))
                 .expect("open policy store"),
             principal_name: Arc::new(std::sync::Mutex::new(Some("test".to_string()))),
+            principal_kind: Arc::new(std::sync::Mutex::new(crate::policy::PrincipalKind::ApiKey)),
+            principal_display: Arc::new(std::sync::Mutex::new(None)),
         };
         (ctx, tmp)
     }

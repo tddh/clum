@@ -9,6 +9,7 @@ mod files;
 mod forward;
 mod handler;
 mod http_server;
+mod oauth;
 mod policy;
 mod policy_cli;
 mod progress;
@@ -169,6 +170,9 @@ async fn main() -> anyhow::Result<()> {
     if args.len() > 1 && args[1] == "policy" {
         return policy_cli::run_policy_command(&args[2..]).await;
     }
+    if args.len() > 1 && args[1] == "principal" {
+        return policy_cli::run_principal_command(&args[2..]).await;
+    }
     if args.len() > 1 && args[1] == "bridge" {
         return run_bridge_command(&args[2..]).await;
     }
@@ -191,6 +195,9 @@ async fn main() -> anyhow::Result<()> {
         }
         None => server_config::ServerConfig::default(),
     };
+
+    // OAuth settings are read once here; changing them requires a restart.
+    let oauth_settings = file_config.oauth.clone();
 
     // Merge: CLI > config file > defaults
     // Resolve methods and token map first (they borrow file_config)
@@ -399,6 +406,8 @@ async fn main() -> anyhow::Result<()> {
         command_policy: Arc::new(std::sync::RwLock::new(file_config.command_policy)),
         policy: Arc::clone(&policy),
         principal_name: Arc::new(std::sync::Mutex::new(None)),
+        principal_kind: Arc::new(std::sync::Mutex::new(crate::policy::PrincipalKind::ApiKey)),
+        principal_display: Arc::new(std::sync::Mutex::new(None)),
     });
 
     match cli.mode.as_str() {
@@ -467,6 +476,7 @@ async fn main() -> anyhow::Result<()> {
                 audit_db: Arc::clone(&audit_db),
                 policy: Arc::clone(&policy),
                 bridge_store: Arc::clone(&bridge_store),
+                oauth_enabled: oauth_settings.enabled,
             };
             let reg = Arc::clone(&bridge_registry);
             tokio::spawn(async move {
@@ -490,10 +500,21 @@ async fn main() -> anyhow::Result<()> {
                 Some(cert),
                 Some(key),
                 token_ttl_hours,
+                &oauth_settings,
             )
             .await
         }
         _ => {
+            // stdio has no HTTP surface, so there is nowhere to serve the
+            // metadata document or answer a 401 challenge. Say so rather than
+            // silently discarding a config the operator believes is active.
+            if oauth_settings.enabled {
+                tracing::warn!(
+                    "oauth.enabled=true is IGNORED in stdio mode: OAuth needs the HTTP surface \
+                     (metadata document + WWW-Authenticate challenge). Run with --mode http, \
+                     or set oauth.enabled=false to silence this warning."
+                );
+            }
             let tools_definition = schema::tools_definition();
             tracing::info!("clum-mcp server starting (stdio mode)");
             handler::run_mcp_stdio_loop(ctx, tools_definition).await

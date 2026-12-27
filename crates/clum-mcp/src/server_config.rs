@@ -68,6 +68,11 @@ pub struct ServerConfig {
 
     #[serde(default)]
     pub file_transfer: FileTransferConfig,
+
+    /// OAuth resource-server authentication. Absent or `enabled: false` keeps
+    /// the server API-key-only. Read once at startup; changes need a restart.
+    #[serde(default)]
+    pub oauth: crate::oauth::OAuthSettings,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -193,6 +198,7 @@ impl Default for ServerConfig {
             recordings_retention_days: default_recordings_retention_days(),
             recordings_max_size_mb: default_recordings_max_size_mb(),
             file_transfer: FileTransferConfig::default(),
+            oauth: crate::oauth::OAuthSettings::default(),
         }
     }
 }

@@ -62,6 +62,23 @@ enum RoleCommand {
         #[arg(long)]
         role: String,
     },
+    /// Bind an OAuth subject (the token's `sub`) to a role.
+    ///
+    /// An OAuth subject has no powers until bound: it never inherits the
+    /// API-key legacy superadmin fallback. The subject is created here on
+    /// demand, since the identity provider owns it.
+    BindOauth {
+        /// The token's `sub` claim — stable and signed. Not the display name.
+        #[arg(long = "subject", conflicts_with = "user")]
+        subject: Option<String>,
+        /// Bind by the IdP-reported label (email / username) instead of `sub`.
+        /// Recorded on the subject's first authenticated call; see
+        /// `clum-mcp principal list`. Ambiguous labels are rejected.
+        #[arg(long = "user", conflicts_with = "subject")]
+        user: Option<String>,
+        #[arg(long)]
+        role: String,
+    },
     /// Remove a role binding from an API key.
     Unbind {
         #[arg(long = "key")]
@@ -171,6 +188,26 @@ pub async fn run_role_command(args: &[String]) -> Result<()> {
                 if changed { "Bound" } else { "Already bound:" }
             );
         }
+        RoleCommand::BindOauth {
+            subject,
+            user,
+            role,
+        } => {
+            // Resolve to `sub` before binding: the label is mutable, the subject
+            // is what authorization keys on.
+            let subject = match (subject, user) {
+                (Some(s), _) => s,
+                (None, Some(u)) => policy.resolve_display_name(&u)?,
+                (None, None) => anyhow::bail!("specify --subject <sub> or --user <label>"),
+            };
+            let changed = policy.bind_as(crate::policy::PrincipalKind::OAuth, &subject, &role)?;
+            let detail = format!("policy: role bind-oauth subject={subject} role={role}");
+            log_change(&db_path, detail).await?;
+            println!(
+                "{} oauth subject '{subject}' → '{role}'",
+                if changed { "Bound" } else { "Already bound:" }
+            );
+        }
         RoleCommand::Unbind { key, role } => {
             let changed = policy.unbind(&key, &role)?;
             let detail = format!("policy: role unbind key={key} role={role}");
@@ -217,12 +254,23 @@ fn print_roles(policy: &PolicyStore) {
     }
 
     let bindings = policy.list_bindings();
+    // An OAuth `sub` is opaque; show the IdP label next to it so an operator can
+    // tell who a binding belongs to without decoding a token.
+    let labels: std::collections::HashMap<String, String> = policy
+        .list_principals()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|p| p.display_name.map(|d| (p.name, d)))
+        .collect();
     println!("\nbindings:");
     if bindings.is_empty() {
         println!("  (none)");
     }
     for (principal, role) in bindings {
-        println!("  {principal} → {role}");
+        match labels.get(&principal) {
+            Some(label) => println!("  {label} ({principal}) → {role}"),
+            None => println!("  {principal} → {role}"),
+        }
     }
 }
 
@@ -250,6 +298,10 @@ enum PolicyCommand {
         tool: String,
         #[arg(long)]
         host: Option<String>,
+        /// Treat --key as an OAuth subject (`sub`) instead of an API key name.
+        /// OAuth subjects never inherit the legacy group/superadmin fallback.
+        #[arg(long)]
+        oauth: bool,
     },
 }
 
@@ -260,7 +312,17 @@ pub async fn run_policy_command(args: &[String]) -> Result<()> {
     let (db_path, policy) = open_policy(cli.db)?;
 
     match cli.command {
-        PolicyCommand::Explain { key, tool, host } => {
+        PolicyCommand::Explain {
+            key,
+            tool,
+            host,
+            oauth,
+        } => {
+            let kind = if oauth {
+                crate::policy::PrincipalKind::OAuth
+            } else {
+                crate::policy::PrincipalKind::ApiKey
+            };
             let capability = capability_for_tool(&tool)
                 .or_else(|| Capability::parse(&tool))
                 .ok_or_else(|| {
@@ -273,8 +335,15 @@ pub async fn run_policy_command(args: &[String]) -> Result<()> {
                 Some(host) => Some(resolve_host(&db_path, &cli.hosts_file, host).await),
                 None => None,
             };
-            let group_hint = policy.principal_group(&key);
-            let decision = policy.check(
+            // An OAuth subject has no clum group; a group hint would only
+            // matter to the legacy fallback, which OAuth never reaches.
+            let group_hint = if oauth {
+                None
+            } else {
+                policy.principal_group(&key)
+            };
+            let decision = policy.check_as(
+                kind,
                 &key,
                 group_hint.as_deref(),
                 capability,
@@ -282,6 +351,7 @@ pub async fn run_policy_command(args: &[String]) -> Result<()> {
             );
 
             println!("principal:  {key}");
+            println!("kind:       {}", kind.as_str());
             if let Some(group) = &group_hint {
                 println!("key group:  {group}");
             }
@@ -300,7 +370,8 @@ pub async fn run_policy_command(args: &[String]) -> Result<()> {
                 if decision.allowed { "ALLOW" } else { "DENY" }
             );
             if crate::capability::exec_tool_capabilities(&tool).is_some() {
-                let read_only = policy.check(
+                let read_only = policy.check_as(
+                    kind,
                     &key,
                     group_hint.as_deref(),
                     crate::capability::Capability::CommandRead,
@@ -390,5 +461,57 @@ async fn log_change(db_path: &Path, detail: String) -> Result<()> {
         error_message: None,
     })
     .await;
+    Ok(())
+}
+
+#[derive(Parser)]
+struct PrincipalCli {
+    #[arg(long, global = true)]
+    db: Option<PathBuf>,
+    #[command(subcommand)]
+    command: PrincipalCommand,
+}
+
+#[derive(Subcommand)]
+enum PrincipalCommand {
+    /// List every known principal: API keys and OAuth subjects, with the
+    /// IdP-reported label and current role bindings.
+    ///
+    /// An OAuth subject's label appears after its first authenticated call —
+    /// this server does not pull the IdP user directory.
+    List,
+}
+
+pub async fn run_principal_command(args: &[String]) -> Result<()> {
+    let cli = PrincipalCli::parse_from(
+        std::iter::once("clum-mcp principal".to_string()).chain(args.iter().cloned()),
+    );
+    let (_db_path, policy) = open_policy(cli.db)?;
+    match cli.command {
+        PrincipalCommand::List => {
+            let rows = policy.list_principals()?;
+            println!(
+                "{:<10} {:<26} {:<28} {:<20} ROLES",
+                "KIND", "NAME (authorization key)", "DISPLAY NAME", "CREATED"
+            );
+            if rows.is_empty() {
+                println!("(none)");
+            }
+            for p in rows {
+                println!(
+                    "{:<10} {:<26} {:<28} {:<20} {}",
+                    p.kind,
+                    p.name,
+                    p.display_name.as_deref().unwrap_or("-"),
+                    &p.created_at[..p.created_at.len().min(19)],
+                    if p.roles.is_empty() {
+                        "(no bindings — denied)".to_string()
+                    } else {
+                        p.roles.join(",")
+                    }
+                );
+            }
+        }
+    }
     Ok(())
 }

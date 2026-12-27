@@ -36,8 +36,14 @@ quinn = { workspace = true, features = ["rustls"] }
 rmcp.workspace = true
 axum.workspace = true
 axum-server = { version = "0.9", features = ["tls-rustls-ring"] }
+oauth-resource-server.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 rcgen = "0.13"
+# `testing` supplies a fake JWKS authority and a signed-token builder, so the
+# OAuth tests verify real signatures rather than mocking the validator.
+# default-features = false keeps the TLS backend identical to the normal build
+# (Cargo merges features across tables).
+oauth-resource-server = { workspace = true, features = ["testing"] }

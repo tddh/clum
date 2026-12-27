@@ -211,6 +211,8 @@ clum 在命令规则引擎之前先做**角色能力判定**（`role → grant �
 | **不得自行提权** | `clum-mcp role grant/bind/unbind`、`clum-mcp policy explain` 是 **server 本机管理命令**。不要通过 `exec`/Bash 自行调用它们修改策略；需要新权限时，向用户说明所需 capability 与目标主机，由管理员批准 |
 | **按 capability 理解拒绝** | 拒绝消息会指出缺少的 capability（如 `command:exec`、`command:read`、`file:write`、`session:attach`）。`command:read` 只允许显式标记为只读的 `exec`/`batch_exec` 命令；不要用其他工具绕过（例如缺 `file:write` 时改用 `exec` 重定向写文件） |
 | **CLI relay 同样受限** | `clum-cli term/forward/push/pull/list` 在连接建立时按 purpose 判定 capability；`replay` 的 HTTPS `/recordings` 也按 host + `recording:read` 判定。被拒绝时不要反复重连。主机名不存在时服务端返回 `host not found: <host>`（不再表现为 `connection lost / closed by peer: 0`） |
+| **两种认证方式** | 服务端可同时接受 API key 与 OAuth 令牌（`oauth:` 配置段，默认关闭）。OAuth 主体在管理员执行 `role bind-oauth` 绑定角色前**一律拒绝**，且不会继承 API key 的旧超管兜底。收到 `401` 且响应带 `WWW-Authenticate: Bearer resource_metadata=...` 时，说明该服务端启用了 OAuth，应由 MCP 客户端自行完成授权与刷新，**不要试图用 `exec` 去拿令牌或改配置** |
+| **`FORBIDDEN` 与 scope 无关** | OAuth 的 scope 只是入口门槛；能否操作某主机某工具仍由 role/grant 决定。缺权限时向用户说明所需 capability 与目标主机，不要尝试换 scope 或换令牌绕过 |
 
 ### paste_buffer 是危险操作
 
