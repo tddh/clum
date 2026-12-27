@@ -73,15 +73,28 @@ pub(crate) async fn audit_flagged(
     // prefix pushed the command out of view entirely. Who acted is resolved
     // from `principals` into the WHO column instead; this marker survives even
     // if the principal row is later removed.
-    let kind = *ctx.principal_kind.lock().unwrap_or_else(|e| e.into_inner());
-    let prefix = match kind {
-        crate::policy::PrincipalKind::OAuth => "auth=oauth",
-        crate::policy::PrincipalKind::ApiKey => "auth=api_key",
-    };
-    let detail = if detail.is_empty() {
-        prefix.to_string()
+    // `principal_name` is the only reliable "did this call authenticate"
+    // signal: `principal_kind` defaults to ApiKey, so stdio mode and the
+    // bootstrap loopback pass would otherwise be recorded as `auth=api_key`
+    // — claiming a credential that was never presented.
+    let authenticated = ctx
+        .principal_name
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some();
+    let detail = if authenticated {
+        let kind = *ctx.principal_kind.lock().unwrap_or_else(|e| e.into_inner());
+        let prefix = match kind {
+            crate::policy::PrincipalKind::OAuth => "auth=oauth",
+            crate::policy::PrincipalKind::ApiKey => "auth=api_key",
+        };
+        if detail.is_empty() {
+            prefix.to_string()
+        } else {
+            format!("{prefix} {detail}")
+        }
     } else {
-        format!("{prefix} {detail}")
+        detail.to_string()
     };
     let detail = detail.as_str();
     let event = AuditEvent {

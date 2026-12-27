@@ -1658,7 +1658,7 @@ mod tests {
         assert_eq!(row.kind, "oauth");
         assert_eq!(
             env.policy
-                .resolve_display_name("alice@example.test")
+                .resolve_display_name(None, "alice@example.test")
                 .unwrap(),
             "idp-sub-named"
         );

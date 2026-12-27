@@ -545,18 +545,21 @@ async fn run_agent_command(args: &[String]) -> anyhow::Result<()> {
                 );
             }
             let group = if is_admin { None } else { group };
-            let key = store.add(name, group).await?;
-            // Convenience for `principal set-display --key`: the key name is
-            // often a role ("ci", "omp-agent"), so record who owns it up front.
-            if let Some(display) = args
+            // Validate the label BEFORE minting the key: the raw key is printed
+            // once and never stored, so failing after `add` would leave a live
+            // key nobody can ever use.
+            let display = args
                 .iter()
                 .position(|a| a == "--display")
                 .and_then(|i| args.get(i + 1))
-            {
-                let policy = crate::policy::PolicyStore::open(&db_path)?;
-                policy.set_display_name(crate::policy::PrincipalKind::ApiKey, name, display)?;
-                println!("Display name: {display}");
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+            if args.iter().any(|a| a == "--display") && display.is_none() {
+                anyhow::bail!("--display requires a non-empty label");
             }
+            let key = store.add(name, group).await?;
+            // Print the secret immediately: it is shown once and never stored,
+            // so any later failure (e.g. writing the label) must not swallow it.
             println!("API Key: {key}");
             if let Some(g) = group {
                 println!("Group: {g}");
@@ -564,16 +567,26 @@ async fn run_agent_command(args: &[String]) -> anyhow::Result<()> {
                 println!("Group: (none — superadmin)");
             }
             println!("Please save this key. It will not be shown again.");
+            // Convenience for `principal set-display --key`: the key name is
+            // often a role ("ci", "omp-agent"), so record who owns it up front.
+            if let Some(display) = display {
+                let policy = crate::policy::PolicyStore::open(&db_path)?;
+                policy.set_display_name(crate::policy::PrincipalKind::ApiKey, name, display)?;
+                println!("Display name: {display}");
+            }
         }
         Some("list") => {
             let keys = store.list().await;
             // Labels live in `principals`; show them here too so this listing
             // answers "whose key is this" without a second command.
+            // Only api_key rows: the same name can also exist as an OAuth
+            // subject, and its IdP label must not be shown as the key's.
             let labels: std::collections::HashMap<String, String> =
                 crate::policy::PolicyStore::open(&db_path)
                     .and_then(|policy| policy.list_principals())
                     .unwrap_or_default()
                     .into_iter()
+                    .filter(|p| p.kind == crate::policy::PrincipalKind::ApiKey.as_str())
                     .filter_map(|p| p.display_name.map(|d| (p.name, d)))
                     .collect();
             println!(

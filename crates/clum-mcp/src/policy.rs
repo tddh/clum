@@ -738,26 +738,53 @@ impl PolicyStore {
         Ok(())
     }
 
-    /// Resolve a display label back to the subject it belongs to.
+    /// Resolve a display label back to the principal it belongs to.
     ///
     /// Errors on ambiguity rather than guessing: two IdP accounts can share a
     /// label (e.g. the same email in different realms), and binding the wrong
     /// one would grant access to the wrong person.
-    pub fn resolve_display_name(&self, display_name: &str) -> Result<String> {
+    ///
+    /// `kind` narrows the search. Labels are not unique across kinds — an
+    /// operator may label a key with the same string an IdP reports. Resolving
+    /// without it would hand an API key name to `bind-oauth`, which then fails
+    /// on the kind collision and tells the operator to rename the key, when the
+    /// real mistake was using a label that belongs to the other kind.
+    /// `None` searches both kinds (operator lookups).
+    pub fn resolve_display_name(
+        &self,
+        kind: Option<PrincipalKind>,
+        display_name: &str,
+    ) -> Result<String> {
         let conn = self.db.lock();
-        let mut stmt =
-            conn.prepare("SELECT name FROM principals WHERE display_name = ?1 ORDER BY name")?;
-        let names: Vec<String> = stmt
-            .query_map(params![display_name], |row| row.get::<_, String>(0))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let (sql, bind_kind) = match kind {
+            Some(kind) => (
+                "SELECT name FROM principals WHERE display_name = ?1 AND kind = ?2 ORDER BY name",
+                Some(kind.as_str().to_string()),
+            ),
+            None => (
+                "SELECT name FROM principals WHERE display_name = ?1 ORDER BY name",
+                None,
+            ),
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let names: Vec<String> = match &bind_kind {
+            Some(kind) => stmt
+                .query_map(params![display_name, kind], |row| row.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?,
+            None => stmt
+                .query_map(params![display_name], |row| row.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?,
+        };
+        let of_kind = kind.map(|k| format!("{} ", k.as_str())).unwrap_or_default();
         match names.len() {
             0 => anyhow::bail!(
-                "no principal has display name '{display_name}' — it is recorded on first \
-                 authenticated call; use `clum-mcp principal list`, or bind by --subject"
+                "no {of_kind}principal has display name '{display_name}' — an OAuth label is \
+                 recorded on its first authenticated call, an API key label is set with \
+                 `principal set-display`; see `clum-mcp principal list`"
             ),
             1 => Ok(names.into_iter().next().expect("len checked")),
             _ => anyhow::bail!(
-                "display name '{display_name}' matches {} subjects ({}); bind by --subject",
+                "display name '{display_name}' matches {} {of_kind}subjects ({}); bind by --subject",
                 names.len(),
                 names.join(", ")
             ),
@@ -2113,11 +2140,15 @@ mod tests {
             .note_display_name(PrincipalKind::OAuth, "idp-sub-x", "alice@example.com")
             .unwrap();
         assert_eq!(
-            store.resolve_display_name("alice@example.com").unwrap(),
+            store
+                .resolve_display_name(None, "alice@example.com")
+                .unwrap(),
             "idp-sub-x"
         );
         // Unknown label must not silently bind something.
-        assert!(store.resolve_display_name("nobody@example.com").is_err());
+        assert!(store
+            .resolve_display_name(None, "nobody@example.com")
+            .is_err());
     }
 
     #[test]
@@ -2131,7 +2162,7 @@ mod tests {
             .note_display_name(PrincipalKind::OAuth, "sub-b", "shared@example.com")
             .unwrap();
         let err = store
-            .resolve_display_name("shared@example.com")
+            .resolve_display_name(None, "shared@example.com")
             .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("matches 2 subjects"), "{msg}");
@@ -2173,10 +2204,14 @@ mod tests {
                 .allowed
         );
         assert_eq!(
-            store.resolve_display_name("alice@new.example").unwrap(),
+            store
+                .resolve_display_name(None, "alice@new.example")
+                .unwrap(),
             "idp-sub-x"
         );
-        assert!(store.resolve_display_name("alice@old.example").is_err());
+        assert!(store
+            .resolve_display_name(None, "alice@old.example")
+            .is_err());
         assert_eq!(
             store
                 .list_principals()
@@ -2389,6 +2424,55 @@ mod tests {
     }
 
     #[test]
+    fn label_resolution_can_be_restricted_to_one_kind() {
+        // A label an operator gave a key must not be handed to `bind-oauth`:
+        // the kind collision would then blame the key's name instead of the
+        // real mistake (using the other kind's label).
+        let store = open_store(&[("ci", Some("dev"))]);
+        store
+            .set_display_name(PrincipalKind::ApiKey, "ci", "shared@example.com")
+            .unwrap();
+        assert_eq!(
+            store
+                .resolve_display_name(Some(PrincipalKind::ApiKey), "shared@example.com")
+                .unwrap(),
+            "ci"
+        );
+        let err = store
+            .resolve_display_name(Some(PrincipalKind::OAuth), "shared@example.com")
+            .unwrap_err();
+        assert!(err.to_string().contains("no oauth principal"), "{err}");
+        // Unrestricted resolution still sees it (used by operator lookups).
+        assert_eq!(
+            store
+                .resolve_display_name(None, "shared@example.com")
+                .unwrap(),
+            "ci"
+        );
+    }
+
+    #[test]
+    fn same_label_across_kinds_is_ambiguous_even_when_restricted() {
+        let store = open_store(&[("ci", Some("dev"))]);
+        store
+            .set_display_name(PrincipalKind::ApiKey, "ci", "dup@example.com")
+            .unwrap();
+        for sub in ["sub-a", "sub-b"] {
+            store
+                .set_display_name(PrincipalKind::OAuth, sub, "dup@example.com")
+                .unwrap();
+        }
+        // Restricted to OAuth there are still two: must refuse, never guess.
+        let err = store
+            .resolve_display_name(Some(PrincipalKind::OAuth), "dup@example.com")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("matches 2 oauth subjects"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn api_key_can_be_labelled_and_resolved_like_an_oauth_subject() {
         let store = open_store(&[("omp-agent", Some("dev"))]);
         store
@@ -2402,7 +2486,7 @@ mod tests {
             .expect("present");
         assert_eq!(row.display_name.as_deref(), Some("张三（运维）"));
         assert_eq!(
-            store.resolve_display_name("张三（运维）").unwrap(),
+            store.resolve_display_name(None, "张三（运维）").unwrap(),
             "omp-agent"
         );
     }
@@ -2455,7 +2539,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            store.resolve_display_name("alice@example.com").unwrap(),
+            store
+                .resolve_display_name(None, "alice@example.com")
+                .unwrap(),
             "sub-not-seen-yet"
         );
         // Still default-deny: a label grants nothing.

@@ -1135,6 +1135,90 @@ mod tests {
         (ctx, tmp)
     }
 
+    #[tokio::test]
+    async fn unauthenticated_calls_are_not_labelled_as_api_key() {
+        // stdio mode and the bootstrap loopback pass present no credential, but
+        // `principal_kind` defaults to ApiKey. Stamping `auth=api_key` on them
+        // would claim a credential that was never presented.
+        let (ctx, _tmp) = grouped_ctx("dev");
+        *ctx.principal_name.lock().unwrap() = None;
+        audit(
+            &ctx,
+            clum_core::types::AuditAction::Exec,
+            "tf001",
+            "clum",
+            None,
+            "df -h",
+            None,
+            true,
+            1,
+            None,
+        )
+        .await;
+        let json = ctx
+            .audit_db
+            .query(
+                crate::audit::query::QueryParams {
+                    host: None,
+                    action: None,
+                    agent: None,
+                    since: None,
+                    until: None,
+                    success: None,
+                    limit: None,
+                    host_names: None,
+                },
+                crate::audit::query::OutputFormat::Json,
+            )
+            .await
+            .unwrap();
+        assert!(json.contains("df -h"), "{json}");
+        assert!(!json.contains("auth=api_key"), "{json}");
+        assert!(!json.contains("auth=oauth"), "{json}");
+    }
+
+    #[tokio::test]
+    async fn authenticated_calls_do_carry_the_auth_marker() {
+        let (ctx, _tmp) = grouped_ctx("dev");
+        for (kind, marker) in [
+            (crate::policy::PrincipalKind::ApiKey, "auth=api_key"),
+            (crate::policy::PrincipalKind::OAuth, "auth=oauth"),
+        ] {
+            *ctx.principal_kind.lock().unwrap() = kind;
+            audit(
+                &ctx,
+                clum_core::types::AuditAction::Exec,
+                "tf001",
+                "clum",
+                None,
+                "uptime",
+                None,
+                true,
+                1,
+                None,
+            )
+            .await;
+            let json = ctx
+                .audit_db
+                .query(
+                    crate::audit::query::QueryParams {
+                        host: None,
+                        action: None,
+                        agent: None,
+                        since: None,
+                        until: None,
+                        success: None,
+                        limit: Some(1),
+                        host_names: None,
+                    },
+                    crate::audit::query::OutputFormat::Json,
+                )
+                .await
+                .unwrap();
+            assert!(json.contains(&format!("{marker} uptime")), "{json}");
+        }
+    }
+
     async fn ctx_with_command_capability(
         capabilities: &[crate::capability::Capability],
         rules: Option<clum_command_kb::RuleSet>,

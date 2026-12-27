@@ -197,7 +197,9 @@ pub async fn run_role_command(args: &[String]) -> Result<()> {
             // is what authorization keys on.
             let subject = match (subject, user) {
                 (Some(s), _) => s,
-                (None, Some(u)) => policy.resolve_display_name(&u)?,
+                (None, Some(u)) => {
+                    policy.resolve_display_name(Some(crate::policy::PrincipalKind::OAuth), &u)?
+                }
                 (None, None) => anyhow::bail!("specify --subject <sub> or --user <label>"),
             };
             let changed = policy.bind_as(crate::policy::PrincipalKind::OAuth, &subject, &role)?;
@@ -557,6 +559,14 @@ pub async fn run_principal_command(args: &[String]) -> Result<()> {
             )
             .await?;
             println!("{name} → {display}");
+            if kind == crate::policy::PrincipalKind::OAuth {
+                // Say so rather than let the operator believe it stuck: the IdP
+                // re-reports its own label on every authenticated request.
+                println!(
+                    "note: the IdP re-reports this subject's label on its next request \
+                     and will overwrite it; change it at the IdP instead"
+                );
+            }
         }
     }
     Ok(())
