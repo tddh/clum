@@ -370,13 +370,26 @@ pub fn spawn_refresh_loop(
     let weak = Arc::downgrade(&validator);
     drop(validator);
     tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(interval);
-        ticker.tick().await; // the first tick fires immediately; startup already loaded keys
+        // Wait in short slices rather than one `interval`-long sleep: the
+        // library's own loop can wake on its private `alive` watch, which is not
+        // exposed, so poll the weak handle instead. Otherwise the task would
+        // stay pending for up to a full cadence (an hour by default) after
+        // shutdown, delaying runtime teardown.
+        const PROBE: Duration = Duration::from_millis(250);
+        let mut waited = Duration::ZERO;
         loop {
-            ticker.tick().await;
+            tokio::time::sleep(PROBE.min(interval)).await;
             let Some(validator) = weak.upgrade() else {
                 return;
             };
+            waited = waited.saturating_add(PROBE);
+            if waited < interval {
+                // Drop the strong handle before sleeping again, or the loop
+                // would itself keep the validator alive.
+                drop(validator);
+                continue;
+            }
+            waited = Duration::ZERO;
             match validator.refresh_now().await {
                 Ok(keys) => tracing::debug!(keys, "OAuth signing keys re-read"),
                 Err(e) => tracing::warn!(
@@ -591,6 +604,28 @@ oauth:
         assert!(
             handle.is_finished(),
             "refresh loop must exit once the validator is dropped"
+        );
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn loop_exits_promptly_even_with_an_hour_long_cadence() {
+        // The 20ms cadence used by the other tests hides this: with the
+        // production default (3600s) a single uninterruptible sleep would leave
+        // the task pending for an hour after shutdown, delaying runtime
+        // teardown. It must notice the drop within a probe slice instead.
+        let validator = enabled().build().unwrap().expect("enabled builds Some");
+        let handle = spawn_refresh_loop(Arc::clone(&validator), Duration::from_secs(3600));
+        drop(validator);
+        for _ in 0..40 {
+            if handle.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            handle.is_finished(),
+            "loop must exit shortly after the validator is dropped, not after a full interval"
         );
         handle.await.unwrap();
     }
