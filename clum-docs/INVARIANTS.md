@@ -69,17 +69,21 @@
 
 **重审时机**：出现多个真实"UDP 被封锁"部署案例时，评估 WebSocket 回退通道（代价：新增一条数据面路径与攻击面）。
 
-## 8. 审计写入当前是 fail-open（已知债务）
+## 8. 审计写入不阻断操作，但失败必须可见
 
-**约定**：审计写库失败仅记日志、不阻断操作（`audit/log.rs`）——**审计不是强制门**。防篡改双层：中央审计库为前向哈希链（见下），录制侧 chattr +a。
+**约定**：审计写库失败**不阻断、不回滚**操作（`audit/log.rs`）——**审计不是强制门**。防篡改双层：中央审计库为前向哈希链（见下），录制侧 chattr +a。
 
-**2026-09 哈希链增量**：每条审计写入携带 `entry_hash = SHA256(prev_hash ‖ payload)`（payload 为 14 值列长度前缀串接，`chain.rs` 单一实现供写入与校验两侧共用）；`clum-mcp audit verify` 全链重算，篡改/删除可检测（对被篡改数据报告 BROKEN 而非 panic）。cleanup 删除哈希行前在 `audit_chain_checkpoints` 记录断点（管理删除承认机制）；自检 warn 为事后检测，不能恢复已删数据。链保证"存在的内容未被改"，不保证"该发生的都已记录"——后者仍是下述 fail-open 债务。chain head 打印在 verify 输出中，供外置比对；外置自动化（WORM/objstore）为后续批次。
+**术语澄清**：这不是授权层面的 fail-open。授权在 `tools/mod.rs::authorize` 判定，**早于**审计写入，两者独立——审计失败不会放行本该拒绝的调用。真实风险是**操作已执行但未留痕**，事后无法归属。
+
+**2026-12-27 增量（失败可见化）**：`AuditDb::log` 改为返回 `bool`，失败时累加 `write_failures` 计数并记录 `last_write_error`；`execute_tool` 在本次调用引发失败时向结果注入 `audit_warning`（`recorded:false` + 原因 + 累计次数 + 排查指引），`audit stats` 输出 `AUDIT WRITE FAILURES` 段。**为什么必须显式告知**：缺一条事件不构成断链，`audit verify` 依然 OK——链校验通过会给人"审计完好"的错觉，故不能只依赖服务端日志。操作语义与判定结果均不变。
+
+**2026-09 哈希链增量**：每条审计写入携带 `entry_hash = SHA256(prev_hash ‖ payload)`（payload 为 14 值列长度前缀串接，`chain.rs` 单一实现供写入与校验两侧共用）；`clum-mcp audit verify` 全链重算，篡改/删除可检测（对被篡改数据报告 BROKEN 而非 panic）。cleanup 删除哈希行前在 `audit_chain_checkpoints` 记录断点（管理删除承认机制）；自检 warn 为事后检测，不能恢复已删数据。链保证"存在的内容未被改"，不保证"该发生的都已记录"——后者由 `write_failures` 计数与 `audit_warning` 显式暴露（见上），但仍不阻断操作。chain head 打印在 verify 输出中，供外置比对；外置自动化（WORM/objstore）为后续批次。
 
 **2026-09-14 篡改演练注（生产数据副本 T1–T6，全部检出）**：两点实测发现须与上段语义合并理解——① `prev_hash` 列为 TEXT affinity，攻击者写入的非字符串值（如 INTEGER）被 SQLite 自动转为文本再落盘，"类型混淆绕过格式预判"路径**不存在**（恒 BROKEN）；② checkpoint 白名单伪造（§风险披露的 R1 窗口）在本地 verify 看似 OK，但必然留下两个可观测指纹：`Chain segments` 计数跳变（无 cleanup 却多段）与 chain head 偏离外置演化序列——巡检两项即把该窗口的可利用性压到"还需要同时伪造段数与链头史"。风险等级由"中"降为"低（依赖外置对账习惯）"。
 
-**理由**：fail-open 当前取舍是可用性优先。但项目以"审计即卖点"，此债务与叙事冲突。
+**理由**：不阻断是可用性优先的取舍——磁盘满不应让远程运维中断，这与 agent-first 定位一致。残留债务是"丢失仍可能发生"，但已不再静默：调用方当场收到警告，运维可从 `audit stats` 看到累计次数。
 
-**重审时机**：任何合规/企业部署需求出现时，优先级提到 P1（fail-closed 选项或双写告警）。
+**重审时机**：任何合规/企业部署需求出现时，评估 fail-closed 选项（执行前先写"意图"审计）或双写到外部 WORM。注意 fail-closed 会把磁盘故障变成运维中断，需与可用性权衡。
 
 ## 9. 敏感输入：审计脱敏 ≠ 录制脱敏
 

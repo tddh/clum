@@ -31,6 +31,7 @@
 | `error_code` | 稳定错误码（Agent 分支用），见下表 |
 | `recovery_hint` | 建议的恢复动作 |
 | `retryable` | 是否可安全重试同一调用 |
+| `audit_warning` | **仅审计写失败时出现**（成功调用也可能带）：该操作已执行但未写入审计链。含 `recorded:false`、`reason`、`total_write_failures`、`note`。**不要因此重试**——`ok` 反映真实执行结果，重试会重复执行；须告知用户该操作无法事后归属。授权判定早于审计，不受影响 |
 
 | error_code | 含义 |
 |-----------|------|

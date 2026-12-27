@@ -59,6 +59,12 @@ const AUDIT_EVENTS_SCHEMA: &str = "
 /// Thread-safe wrapper around a SQLite connection holding the audit events table.
 pub struct AuditDb {
     conn: Arc<Mutex<Connection>>,
+    /// Failed audit writes since startup. The chain stays verifiable when an
+    /// event is missing, so `audit verify` alone cannot reveal the loss — this
+    /// counter is what makes it visible. See `AuditDb::log`.
+    write_failures: Arc<std::sync::atomic::AtomicU64>,
+    /// Most recent failure reason, for the warning surfaced to the caller.
+    last_write_error: Arc<Mutex<Option<String>>>,
 }
 
 impl AuditDb {
@@ -98,6 +104,8 @@ impl AuditDb {
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            write_failures: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            last_write_error: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -111,11 +119,28 @@ impl AuditDb {
         conn.execute_batch(AUDIT_EVENTS_SCHEMA)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            write_failures: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            last_write_error: Arc::new(Mutex::new(None)),
         })
     }
 
     pub fn conn_ref(&self) -> &Arc<Mutex<Connection>> {
         &self.conn
+    }
+
+    /// Number of audit writes that failed since startup. Non-zero means some
+    /// operations happened without leaving a trace.
+    pub fn write_failures(&self) -> u64 {
+        self.write_failures
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Reason of the most recent failed write, if any.
+    pub fn last_write_error(&self) -> Option<String> {
+        self.last_write_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 

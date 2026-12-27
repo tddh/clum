@@ -655,6 +655,19 @@ clum-mcp audit verify [--db /root/.clum/audit.db]
 
 **使用场景**：server 升级/迁移收尾验证、巡检（入 cron，非零退出码天然适配告警联动）、怀疑审计被篡改时的取证第一步。
 
+### `audit_warning`：操作已执行但未留痕
+
+任何工具的返回值若带 `audit_warning`，说明**该操作已经发生，但审计写入失败**（磁盘满、库权限、DB 损坏等）：
+
+```json
+{"ok": true, "...": "...",
+ "audit_warning": {"recorded": false, "reason": "...", "total_write_failures": 3, "note": "..."}}
+```
+
+- **不要重试该操作**：授权判定早于审计写入，`ok` 反映的是真实执行结果；重试会重复执行（可能是危险命令）。
+- **必须告知用户**：这条操作在审计链上不存在，事后无法归属。同时提示排查 server 的审计库。
+- **`audit verify` 仍会报 OK**：缺一条事件是"空隙"而非断链，链校验通过**不代表**审计完好。要看 `audit stats` 的 `AUDIT WRITE FAILURES` 计数。
+
 **备份/演练注意**：拷贝审计库做演练或分析时用 python3 `sqlite3` 的 `backup()` API（在线一致快照，自动合并 WAL）；**禁止在线 cp 三件套**（撕裂风险）；任何对审计库的直改演练先做快照副本，产物用毕清理；生产机不为此安装 sqlite3 CLI。
 
 ## 命令规则裁决（permissive / strict）

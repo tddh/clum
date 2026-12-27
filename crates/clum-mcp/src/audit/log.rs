@@ -5,8 +5,14 @@ use rusqlite::params;
 
 impl AuditDb {
     /// Async wrapper: logs an audit event via spawn_blocking.
-    /// Failures are silently traced — never blocks the caller.
-    pub async fn log(&self, event: AuditEvent) {
+    ///
+    /// Returns whether the event was stored. A failure never blocks or undo the
+    /// operation — authorization is decided before this point — but it must not
+    /// be silent: the command already ran, and without a trace it cannot be
+    /// attributed afterwards. `audit verify` still passes when an event is
+    /// missing (a gap is not a broken chain), so the caller surfaces a warning
+    /// and the failure is counted for `audit stats`.
+    pub async fn log(&self, event: AuditEvent) -> bool {
         let db = self.conn_ref().clone();
         let result = tokio::task::spawn_blocking(move || {
             let conn = db.lock().unwrap_or_else(|e| e.into_inner());
@@ -57,15 +63,22 @@ impl AuditDb {
         })
         .await;
 
-        match result {
-            Ok(Ok(_)) => {} // success, silent
-            Ok(Err(e)) => {
-                tracing::error!("audit write failed: {e}");
-            }
-            Err(join_err) => {
-                tracing::error!("audit spawn_blocking panic: {join_err}");
-            }
-        }
+        let failure = match result {
+            Ok(Ok(_)) => return true,
+            Ok(Err(e)) => format!("audit write failed: {e}"),
+            Err(join_err) => format!("audit spawn_blocking panic: {join_err}"),
+        };
+        self.write_failures
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *self
+            .last_write_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(failure.clone());
+        tracing::error!(
+            total_failures = self.write_failures(),
+            "{failure} — the operation was NOT recorded in the audit chain"
+        );
+        false
     }
 }
 
@@ -145,5 +158,32 @@ mod tests {
         for i in 1..rows.len() {
             assert_eq!(rows[i].1.as_deref(), rows[i - 1].2.as_deref());
         }
+    }
+
+    #[tokio::test]
+    async fn successful_write_reports_true_and_leaves_no_failure() {
+        let db = crate::audit::AuditDb::open_in_memory().unwrap();
+        assert!(db.log(ev("ok")).await);
+        assert_eq!(db.write_failures(), 0);
+        assert_eq!(db.last_write_error(), None);
+    }
+
+    #[tokio::test]
+    async fn failed_write_is_counted_and_reported_not_silent() {
+        // Drop the table so the INSERT fails: the operation would already have
+        // run, so the loss must be visible to the caller and to `audit stats`.
+        let db = crate::audit::AuditDb::open_in_memory().unwrap();
+        {
+            let conn = db.conn_ref().lock().unwrap();
+            conn.execute_batch("DROP TABLE audit_events;").unwrap();
+        }
+        assert!(
+            !db.log(ev("lost")).await,
+            "a failed write must report false"
+        );
+        assert_eq!(db.write_failures(), 1);
+        assert!(db.last_write_error().is_some());
+        assert!(!db.log(ev("lost again")).await);
+        assert_eq!(db.write_failures(), 2, "each loss must be counted");
     }
 }

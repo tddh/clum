@@ -34,7 +34,7 @@
 |---|---|---|
 | 策略写仍为 server 本机 CLI | CLI 不在 MCP 请求内，不经过命令规则引擎；信任边界是 shell 访问权 | 设计约束 |
 | 命令分类依赖 KB 准确性 | `command:read` 只放行显式白名单，误判方向为拒绝 | 持续维护 |
-| 审计写失败 fail-open | 审计不是强制门 | 已知债务 |
+| 审计写失败不阻断操作 | 审计不是强制门；但失败**已不再静默**：结果带 `audit_warning`、`audit stats` 出计数。授权判定早于审计，不受影响 | 有意取舍，见 §13 |
 | 无人工审批通道 | permissive 放行 / strict 拒绝；命令规则仅作防误操作护栏 | 2026-10 决策 |
 | OAuth 令牌吊销窗口 | 本地验签不查吊销：IdP 停用账号后令牌在 `exp` 前仍可用。用 `oauth.max_token_age_secs` 压缩窗口 | 已知边界，见 §4.4 |
 | CLI relay 不支持 OAuth | relay 是长连接字节流，无法在短寿命 JWT 过期时重新认证；继续用 API key | 有意设计 |
@@ -465,7 +465,11 @@ clum-mcp policy explain --key agent-dev --tool exec --host tf001
 | 策略变更 | 变更命令、操作者（CLI）、时间 |
 | relay | purpose、host、agent |
 
-审计写失败当前 fail-open（仅日志），见 §13。
+审计写失败**不阻断操作**（授权判定在此之前，不受影响），但**不再静默**：
+`AuditDb::log` 返回成败，失败累加 `write_failures`；本次调用引发失败时结果注入
+`audit_warning`（`recorded:false` + 原因 + 累计次数），`audit stats` 输出
+`AUDIT WRITE FAILURES` 段。**为什么必须显式告知**：缺一条事件不构成断链，
+`audit verify` 仍报 OK，只看链校验会误以为审计完好。见 §13。
 
 ---
 
@@ -515,7 +519,7 @@ policy_meta(key, value)   -- revision
 - 静态命令解析无法覆盖脚本内部行为、交互式程序、编码/混淆；
 - `command:read` 不是强隔离；`cat /etc/shadow` 等仍受目标 OS 权限约束；
 - 被注入且拿到 server shell 的 admin agent 仍可执行管理 CLI；
-- 审计写失败不阻断操作；
+- 审计写失败不阻断操作（会带 `audit_warning` 告知，但事件确实丢失）；
 - KB 分类误判（方向应为 fail-closed）。
 
 ### 13.3 强隔离建议
@@ -554,7 +558,7 @@ policy_meta(key, value)   -- revision
 |---|---|
 | elicitation 交互式 Accept/Decline（需要真实客户端） | 集成 |
 | 多角色并集/未来 deny grant | 开放 |
-| 审计写失败行为 | 已知债务 |
+| 审计写失败行为 | 不阻断 + 显式告警（2026-12-27） |
 
 ---
 
@@ -580,7 +584,7 @@ P2 子计划：`clum-docs/superpowers/plans/2026-10-20-command-read-capability.m
 | 规则层是否允许 `read_only = true` | 暂不允许 | 白名单维护成本过高时 |
 | `sudo` 是否永远非只读 | 是（v1） | 有明确受控 sudo 策略时 |
 | 策略写如何获得人类确认 | server 本机 shell + 审计 | CLI 接入 MCP 会话时 |
-| 审计写失败是否阻断 | 否（债务） | 合规要求提升时 |
+| 审计写失败是否阻断 | 否；失败已可见（`audit_warning` + `audit stats` 计数） | 合规要求提升时评估 fail-closed |
 | 策略版本/回滚 | 不做（保留审计） | 多管理员并发编辑时 |
 
 ---

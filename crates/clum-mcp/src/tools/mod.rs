@@ -724,8 +724,12 @@ pub async fn execute_tool(
     let op = uuid::Uuid::now_v7().to_string();
     *ctx.current_op.lock().unwrap_or_else(|e| e.into_inner()) = Some(op.clone());
     let start = std::time::Instant::now();
+    // Baseline for detecting an audit write failure caused by THIS call. The
+    // counter is process-wide, so concurrent calls may both see a rise; the
+    // warning is then duplicated rather than missed, which is the safe direction.
+    let audit_failures_before = ctx.audit_db.write_failures();
 
-    let result = match tool_name {
+    let mut result = match tool_name {
         "clum_usage_rules" => Ok(json!({})),
         "host_list" => discovery::host_list(ctx).await,
         "host_filter" => discovery::host_filter(ctx, args).await,
@@ -1014,6 +1018,29 @@ pub async fn execute_tool(
         "tool call"
     );
     *ctx.current_op.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    // A failed audit write must not be silent: the operation already happened,
+    // and `audit verify` still passes when an event is missing (a gap is not a
+    // broken chain). Tell the caller so the loss is visible at the point it
+    // occurs, not only in the server log.
+    let failures_now = ctx.audit_db.write_failures();
+    if failures_now > audit_failures_before {
+        if let Ok(value) = result.as_mut() {
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert(
+                    "audit_warning".to_string(),
+                    json!({
+                        "recorded": false,
+                        "reason": ctx.audit_db.last_write_error(),
+                        "total_write_failures": failures_now,
+                        "note": "this operation was NOT written to the audit chain; \
+                                 authorization was unaffected, but it cannot be \
+                                 attributed afterwards — check the server's audit \
+                                 database (disk space, permissions, corruption)",
+                    }),
+                );
+            }
+        }
+    }
     result
 }
 
@@ -1133,6 +1160,38 @@ mod tests {
             principal_kind: Arc::new(std::sync::Mutex::new(crate::policy::PrincipalKind::ApiKey)),
         };
         (ctx, tmp)
+    }
+
+    #[tokio::test]
+    async fn tool_result_warns_when_the_audit_write_failed() {
+        // Authorization is decided before the audit write, so a failure must not
+        // change the outcome — but the caller has to learn the operation left no
+        // trace, since `audit verify` still passes with a gap.
+        let (ctx, _tmp) = grouped_ctx("dev");
+        {
+            let conn = ctx.audit_db.conn_ref().lock().unwrap();
+            conn.execute_batch("DROP TABLE audit_events;").unwrap();
+        }
+        let mut progress = progress();
+        let out = execute_tool(&ctx, "host_list", json!({}), &mut progress)
+            .await
+            .expect("host_list still succeeds");
+        let warning = out
+            .get("audit_warning")
+            .expect("a failed audit write must surface a warning");
+        assert_eq!(warning["recorded"], json!(false));
+        assert_eq!(warning["total_write_failures"], json!(1));
+        assert!(warning["note"].as_str().unwrap().contains("NOT written"));
+    }
+
+    #[tokio::test]
+    async fn no_audit_warning_on_the_healthy_path() {
+        let (ctx, _tmp) = grouped_ctx("dev");
+        let mut progress = progress();
+        let out = execute_tool(&ctx, "host_list", json!({}), &mut progress)
+            .await
+            .expect("host_list succeeds");
+        assert!(out.get("audit_warning").is_none(), "{out}");
     }
 
     #[tokio::test]

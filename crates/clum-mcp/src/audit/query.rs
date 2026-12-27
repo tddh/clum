@@ -140,6 +140,10 @@ impl AuditDb {
 
     pub async fn stats(&self, since: Option<String>) -> Result<String> {
         let db = self.conn_ref().clone();
+        // Read outside the blocking closure: a lost write leaves no row, so the
+        // counters below cannot reveal it. This is the only place it shows up.
+        let write_failures = self.write_failures();
+        let last_write_error = self.last_write_error();
         tokio::task::spawn_blocking(move || -> Result<String> {
             let conn = db.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -247,6 +251,14 @@ impl AuditDb {
                     )
                     .unwrap_or_else(|_| "none".to_string());
                 output.push_str(&format!("  Latest failure: {}\n", latest_failure));
+            }
+
+            if write_failures > 0 {
+                output.push_str(&format!(
+                    "\nAUDIT WRITE FAILURES: {write_failures} (since startup)\n                       Operations that ran without being recorded. The chain still \
+                     verifies — a missing event is a gap, not a break.\n                       Last error: {}\n",
+                    last_write_error.as_deref().unwrap_or("unknown")
+                ));
             }
 
             Ok(output)
