@@ -293,7 +293,7 @@ close_pane(host="tf01", session_name="clum", pane_id="%0")  # ❌ 违反规则
 | `repl` | 交互式环境（Python >>>、mysql>） | 发送 REPL 命令 |
 | `editor` | 编辑器（vim、nano） | 发送编辑器按键，或 `\x1b:q!\n` 退出 |
 | `pager` | 分页器（less、more） | 发送 `q` 退出 |
-| `unknown` | 无法判断 | 用 `capture_pane` 查看文本自行判断 |
+| `unknown` | 无法判断（含 heredoc / PS2 续行等等待输入但非 shell 就绪的场景） | 用 `capture_pane` 查看文本自行判断；若是 heredoc 续行，先补全或取消（`\x03`）再执行命令 |
 
 > clum bridge 接入 rmux 0.11 后，会结合前台进程信息增强识别：vim/nano/emacs 等 → `editor`，less/more/man 等 → `pager`，python/node/mysql 等 → `repl`，其他非 shell 前台进程 → `running`；`password`/`confirm` 优先级最高，不会被前台进程覆盖；无可靠前台信息时回退屏幕启发式。
 

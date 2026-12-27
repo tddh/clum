@@ -103,23 +103,11 @@ fn detect_terminal_state(text: &str, cursor_col: u16, cursor_visible: bool) -> T
     let window_start = effective_end.saturating_sub(12);
     let window = &lines[window_start..effective_end];
     let tail = window.last().map(|l| l.trim()).unwrap_or("");
-
-    // ── 规则 0：光标不可见 → 先检查编辑器/分页器，否则 Running ──
-    if !cursor_visible {
-        if text.contains("-- INSERT --") || text.contains("-- VISUAL --")
-            || text.contains("-- NORMAL --") || text.contains("-- REPLACE --") {
-            return TerminalState::Editor;
-        }
-        if text.contains("(END)") || text.contains("(end)")
-            || tail.starts_with(':') {
-            return TerminalState::Pager;
-        }
-        return TerminalState::Running;
-    }
+    let window_text = window.join("\n");
 
     // ── 规则 1：密码提示（最高优先级，安全相关） ──
-    // 密码提示可能出现在光标 col=0 的位置（如 sudo 多行输出后光标停在行首）
-    // 必须在 cursor_col=0 规则之前检测，否则会被误判为 Running
+    // 必须先于「光标不可见」与 cursor_col=0：隐藏光标（\x1b[?25l）或光标停在
+    // 行首的密码提示若落到 Running，审计脱敏只认 password，凭据会明文入哈希链。
     let password_keywords = [
         "password:", "Password:", "PASSWORD:",
         "[sudo]", "passphrase", "Passphrase",
@@ -132,7 +120,6 @@ fn detect_terminal_state(text: &str, cursor_col: u16, cursor_visible: bool) -> T
     }
 
     // ── 规则 2：确认提示（高优先级，安全相关） ──
-    // 确认提示也可能在光标 col=0 的位置（如 SSH fingerprint 确认）
     let confirm_patterns = [
         "[y/n]", "[Y/n]", "[y/N]", "(y/n)",
         "Are you sure", "Continue?", "Proceed?",
@@ -145,7 +132,20 @@ fn detect_terminal_state(text: &str, cursor_col: u16, cursor_visible: bool) -> T
         }
     }
 
-    // ── 规则 3：编辑器 ──
+    // ── 规则 0：光标不可见 → 先检查编辑器/分页器，否则 Running ──
+    if !cursor_visible {
+        if window_text.contains("-- INSERT --") || window_text.contains("-- VISUAL --")
+            || window_text.contains("-- NORMAL --") || window_text.contains("-- REPLACE --") {
+            return TerminalState::Editor;
+        }
+        if window_text.contains("(END)") || window_text.contains("(end)")
+            || tail.starts_with(':') {
+            return TerminalState::Pager;
+        }
+        return TerminalState::Running;
+    }
+
+    // ── 规则 3：编辑器（标记只在 12 行窗口内匹配，防输出含标记字样误判） ──
     let editor_markers = [
         "-- INSERT --", "-- VISUAL --", "-- NORMAL --", "-- REPLACE --",
         "-- COMMAND --", "[New File]", "[New DIRECTORY]",
@@ -153,7 +153,7 @@ fn detect_terminal_state(text: &str, cursor_col: u16, cursor_visible: bool) -> T
         "GNU nano", "Pico editor",
     ];
     for marker in &editor_markers {
-        if text.contains(marker) {
+        if window_text.contains(marker) {
             return TerminalState::Editor;
         }
     }
@@ -167,7 +167,7 @@ fn detect_terminal_state(text: &str, cursor_col: u16, cursor_visible: bool) -> T
     if tail.starts_with(':')  // less 的命令模式
         || tail.contains("(END)")
         || tail.contains("(end)")
-        || text.contains("Manual page") && tail.contains("(press h for help)")
+        || window_text.contains("Manual page") && tail.contains("(press h for help)")
     {
         return TerminalState::Pager;
     }
@@ -180,9 +180,15 @@ fn detect_terminal_state(text: &str, cursor_col: u16, cursor_visible: bool) -> T
         }
     }
 
+    // ── 规则 5b：裸 ">" 是 PS2/heredoc 续行提示符，不是 shell ready ──
+    // 单独一行的 ">" 判 Unknown，防 exec 把命令注入成 heredoc 数据；
+    // 带前缀的 "xxx>"（自定义 PS1、mysql> 等）不在此列，仍走规则 6。
+    if tail == ">" {
+        return TerminalState::Unknown;
+    }
+
     // ── 规则 6：Shell 提示符 + cursor 二次验证 ──
     // 借鉴 PiloTY：cursor_col=0 不作为独立规则，而是 shell 提示符的二次验证。
-    // 这样避免了 heredoc `>` 等待输入等非 shell 场景被误判为 Running。
     // PiloTY 的做法：先匹配 shell 提示符模式，匹配成功后再用 cursor 位置区分
     // "真正的提示符"（cursor 在提示符之后）和"命令输出中的提示符文本"（cursor 在 col 0）。
     // 识别两类提示符：传统 bash/sh/zsh 以 $ # > % 结尾；主题化 zsh（agnoster/p10k）以 ➜ ❯ 开头。
