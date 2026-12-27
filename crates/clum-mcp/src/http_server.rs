@@ -1520,6 +1520,31 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn unbound_oauth_subject_may_still_fetch_bootstrap_artifacts() {
+        // Documents a deliberate boundary: /releases/ carries the bridge binary
+        // and CA cert needed to bootstrap a host, so any valid credential may
+        // fetch it — including an OAuth subject with no role binding. "Denied
+        // until bound" applies to operations on hosts, not to these artifacts.
+        let (env, authority) = oauth_env(true, true, |_| {}).await;
+        let token = authority.token().subject("idp-unbound").sign();
+        assert_ne!(
+            request(
+                &env,
+                "GET",
+                "/releases/rmux-bridge-linux-x86_64",
+                Some(&token)
+            )
+            .await,
+            StatusCode::FORBIDDEN
+        );
+        // The same subject is still denied on host-scoped surfaces.
+        assert_eq!(
+            request(&env, "GET", "/recordings/testhost/tf01.cast", Some(&token)).await,
+            StatusCode::FORBIDDEN
+        );
+    }
+
     // ── Regression guards for the review findings ─────────────────────────
 
     #[tokio::test]

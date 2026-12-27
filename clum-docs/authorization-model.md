@@ -187,6 +187,7 @@ clum-mcp policy explain --key <token-sub> --oauth --tool exec --host tf001
 | 配置失败 | 启动失败，绝不静默退化为「只认 key」或「放行一切」 |
 | `accept_static_bearer` | 仅在 OAuth **启用**时生效；关闭时恒接受 API key，避免禁用块意外锁死全部 key |
 | 拒绝语义 | `insufficient_scope` 在所有路径均为 403（不降级为 401，重新登录解决不了缺 scope）；其余为 401 + 挑战 |
+| `/releases/` 例外 | **任何有效凭据**均可取（含未绑定角色的 OAuth 主体）。这里只有 bridge 二进制、`install.sh`、CA 证书等 bootstrap 产物，非机密；新主机必须先能取到它们才能接入。「绑定前一律拒绝」针对的是**主机操作**（MCP 工具、`/recordings`），不含这些产物。反过来 bridge/download token **只能**访问 `/releases/*` |
 | stdio 模式 | 无 HTTP 面，`oauth.enabled=true` 被忽略并在启动时告警 |
 | 审计 | 认证方式写入 `detail`（`auth=oauth`），该字段已在哈希链内；不新增列以免破坏历史链。可读名走表格 WHO 列，不塞进 `detail` |
 
