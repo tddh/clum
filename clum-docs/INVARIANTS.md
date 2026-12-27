@@ -81,6 +81,8 @@
 
 **2026-09-14 篡改演练注（生产数据副本 T1–T6，全部检出）**：两点实测发现须与上段语义合并理解——① `prev_hash` 列为 TEXT affinity，攻击者写入的非字符串值（如 INTEGER）被 SQLite 自动转为文本再落盘，"类型混淆绕过格式预判"路径**不存在**（恒 BROKEN）；② checkpoint 白名单伪造（§风险披露的 R1 窗口）在本地 verify 看似 OK，但必然留下两个可观测指纹：`Chain segments` 计数跳变（无 cleanup 却多段）与 chain head 偏离外置演化序列——巡检两项即把该窗口的可利用性压到"还需要同时伪造段数与链头史"。风险等级由"中"降为"低（依赖外置对账习惯）"。
 
+**升级 SQLite 时的强制复验（rusqlite 0.31→0.44 / SQLite 3.45→3.55 已按此验过）**：`bundled` feature 使 SQLite 随 rusqlite 一起换代，而上述结论依赖 SQLite 的具体行为，故每次升级须重跑两项——① **TEXT affinity**：向 `prev_hash` 写入非字符串值（如 INTEGER），确认 `typeof()` 仍为 `text`，即"类型混淆绕过格式预判"路径仍不存在；② **链等价性**：对同一审计库副本用升级前后两个二进制分别 `audit verify`，要求 `Chain check`、`Hashed events`、`Chain segments` 与 **chain head 逐字节一致**——据此证明换代未改变链语义。另需确认 `SQLITE_STRICT_SUBTYPE` 未被默认开启（当前为编译期可选）。
+
 **理由**：不阻断是可用性优先的取舍——磁盘满不应让远程运维中断，这与 agent-first 定位一致。残留债务是"丢失仍可能发生"，但已不再静默：调用方当场收到警告，运维可从 `audit stats` 看到累计次数。
 
 **重审时机**：任何合规/企业部署需求出现时，评估 fail-closed 选项（执行前先写"意图"审计）或双写到外部 WORM。注意 fail-closed 会把磁盘故障变成运维中断，需与可用性权衡。

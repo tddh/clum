@@ -34,6 +34,9 @@
 - **授权主键固定用 `sub`**：`principal_claims` 仅用于日志/审计显示。库文档明确 `principal` 取自哪个声明由配置决定，用它做主键会在改配置时造成身份错配。
 
 ### Changed
+- **依赖升级：rmcp 3.12.1 → 3.17.0、rusqlite 0.31 → 0.44**（bundled SQLite 3.45.0 → 3.55.0）。rmcp 侧**零代码改动**：旧协议（2025-06-18）握手、68 工具面、无 `arguments` 的调用形态均实测不变；新增对 `2026-07-28` 客户端的 `_meta` 强制校验（规范要求，不影响现有客户端）。收益含 SSE 按 `Last-Event-ID` 精确重放、SSE 错误遵循 retry 策略、会话关闭前等 worker 退出、拒绝重复 `Mcp-Session-Id` 头、取消写入不再阻塞请求超时。rusqlite 侧唯一 breaking 是 `usize`/`u64` 的 `ToSql`/`FromSql` 实现被移除，改动集中在 `rmux-bridge/src/bridge_audit.rs`（`LIMIT` 与 `COUNT` 改用 `i64`，对外签名与 JSON 输出不变）；clum-mcp 零代码改动。**组件影响面**：clum-mcp（两者）、rmux-bridge（仅 rusqlite）；clum-cli / clum-core / clum-command-kb 直接与间接依赖均为 0。QUIC 协议与注册握手未变，故**旧 bridge 兼容新 Server**，可先升 Server 再逐台升 bridge。
+- **移除 `.cargo/audit.toml` 对 RUSTSEC-2026-0459 的忽略**：该公告（libsqlite3-sys 经 bundled SQLite 的本地信息泄露）随 libsqlite3-sys 0.28 → 0.41 已修复，撤忽略后 `cargo audit` 仍 0 漏洞。RUSTSEC-2026-0620（curve25519-dalek AVX-512 后端）仍保留忽略——该后端要求 nightly，项目钉 stable。
+- **INVARIANTS §8 补「升级 SQLite 时的强制复验」**：`bundled` 使 SQLite 随 rusqlite 换代，而哈希链的两条安全结论依赖 SQLite 具体行为，故每次升级须重跑 TEXT affinity 与链等价性（升级前后两个二进制对同一库副本 `audit verify`，要求 chain head 逐字节一致）。本次已按此验过。
 - **非 MCP 路径保留 OAuth 的真实拒绝语义**（自审发现）：此前只有 `/mcp` 返回 OAuth 拒绝，其他路径一律压成统一 401，导致「签名有效但 scope 不足」在 `/recordings` 等路径被降级为 401——客户端会去重新登录，而那解决不了缺 scope。现保留原拒绝（`insufficient_scope` 仍为 403）。兜底分类由 `BadSignature` 改为 `Other`：该处从未验签，而 kind 是库的 metrics 标签。
 - **stdio 模式不再静默忽略 OAuth 配置**（自审发现）：stdio 无 HTTP 面，无处提供元数据与挑战。此前 `oauth.enabled=true` 被无声丢弃；现启动时 `warn` 说明该模式不支持并给出改用 `--mode http` 的指引。
 - **JWKS 自建刷新任务改持弱引用**（自审发现）：原持 `Arc` 强引用使任务永不退出、validator 无法释放；改用 `Arc::downgrade` + `upgrade()` 失败即返回，与库自带后台任务语义一致。
@@ -75,7 +78,7 @@
 - **新增 Dependabot**（`.github/dependabot.yml`）：cargo 与 github-actions，weekly，各限 5 个 PR，minor/patch 分组。
 - **Release 产物附 `SHA256SUMS`**：`release.yml` 在建 Release 前对两个平台包生成校验和并一同上传。
 - **新增 `.cargo/audit.toml`**，忽略两条公告（理由与重评条件写在文件内，CI `ignore` 同步）：
-  - RUSTSEC-2026-0459（libsqlite3-sys 经 bundled SQLite 的本地信息泄露）：需攻击者可写 db + `-wal`，clum 的库仅本进程可写；不为此跨 10 个 minor 升 rusqlite。0.19.3 发版前重评。
+  - RUSTSEC-2026-0459（libsqlite3-sys 经 bundled SQLite 的本地信息泄露）：需攻击者可写 db + `-wal`，clum 的库仅本进程可写；当时决定不为此跨 10 个 minor 升 rusqlite。**该忽略已于 2026-12-27 随 rusqlite 0.44 升级移除**（见下方 Changed）。
   - RUSTSEC-2026-0620（curve25519-dalek 4.1.3 AVX-512 后端）：该后端 `#[cfg(all(backend = "simd", nightly))]`，`nightly` cfg 仅 nightly channel 设置；clum 钉 stable 1.99.1，代码路径不编译。前提是 stable 构建。`cargo audit` 漏洞 2 → 0。
 
 ### Added

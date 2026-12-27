@@ -1,7 +1,7 @@
 #!/bin/bash
 # Roll a clum-mcp deployment back to a snapshot made by backup-mcp.sh.
 #
-# Runs ON THE SERVER (codex-relay).
+# Runs ON THE SERVER host.
 #
 #   bash restore-mcp.sh <snapshot-dir> --binary-only   # safest: code only
 #   bash restore-mcp.sh <snapshot-dir>                 # code + config + database

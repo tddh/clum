@@ -1,7 +1,7 @@
 #!/bin/bash
 # Snapshot everything needed to roll a clum-mcp deployment back.
 #
-# Runs ON THE SERVER (codex-relay). Idempotent: each run makes a new snapshot.
+# Runs ON THE SERVER host. Idempotent: each run makes a new snapshot.
 #
 #   bash backup-mcp.sh              # hot snapshot (service keeps running)
 #   bash backup-mcp.sh --quiesce    # stop service, snapshot, start it again
