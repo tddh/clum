@@ -683,6 +683,7 @@ clum 在执行命令前按规则裁决。默认 `permissive`：未命中显式 d
 
 - **form 弹窗审批（`approval.enabled=true` 时）**：`ask` 裁决不再直接放行/拒绝，而是经 MCP elicitation 在用户端弹框，展示命令原文、主机范围、触发规则、发起人。**用户 Submit 后客户端自动重试，命令才执行**；Decline/Cancel 则返回 `COMMAND_DENIED`（recovery_hint 含 user chose 'decline'/'cancel'）。Agent 规则：**不要替用户决定**——弹框由用户本人操作；被 decline 后不要换写法绕过，也不要伪造重试凭证；同一批准一次性有效，重放会被拒（already used）。客户端不支持 form 弹窗时 fail-closed 拒绝并提示换交互式客户端或找管理员。
 - **默认关闭**（`approval.enabled=false`）：permissive 把 `ask` 视为放行，strict 直接拒绝——与历史行为一致。旧错误码 `APPROVAL_REQUIRED` / `APPROVAL_INVALID` / `approval_id` 只出现在旧日志里。
+- **重复审批缓存**（`approval.cache_ttl_secs`，默认 0 禁用）：用户 accept 后，有效期内**同一主体同一精确命令**免弹窗直接放行（审计 `approval=cached`）。粒度是精确指纹，不是命令模式——批准 `systemctl restart nginx` 只免这条，换服务/换主体仍弹窗。Agent 看到 cached 放行属正常，不必再请求确认。
 - 破坏性清单（rm 关键路径、dd 块设备、mkfs/分区、关机、清防火墙、杀 init、解释器/xargs 包装）由 `config/command-rules.toml` 维护。它是**防误操作的护栏，不是安全边界**：`bash -c "$X"`、变量拼接、脚本文件仍可能绕过。
 - 只读命令直接执行；复合命令取最严：`ls && rm -rf /` 整体按 `rm` 处理。
 - **危险结构按 AST 语义判定**（tree-sitter-bash）：文件重定向（`> file`）、命令替换（`$()`/反引号）、heredoc 记危险结构；**fd 复制/关闭（`2>&1`/`>&2`/`2>&-`）与 here-string（`<<<`）不写盘，不算危险**——只读查询带 `2>&1` 不会被升 ask。引号内的 `>` 是字面字符，不触发。

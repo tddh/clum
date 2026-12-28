@@ -67,6 +67,13 @@ pub struct ApprovalGate {
     ttl: Duration,
     /// nonce → consumption time. In-memory by design (see module docs).
     consumed: Mutex<HashMap<String, Instant>>,
+    /// How long an accepted approval exempts the same call from re-prompting.
+    /// Zero disables the cache (one-time approval, historical behaviour).
+    cache_ttl: Duration,
+    /// (principal, fingerprint) → expiry. An accepted approval lets the exact
+    /// same call by the same principal skip the popup until expiry. In-memory:
+    /// a restart clears it (the signing key rotates anyway).
+    grants: Mutex<HashMap<(String, String), Instant>>,
 }
 
 /// Why a retried approval was refused.
@@ -85,7 +92,8 @@ pub(crate) enum ApprovalRefusal {
 impl ApprovalGate {
     /// Fresh random signing key per process: a restart invalidates every
     /// outstanding state, which bounds cross-restart replay to zero.
-    pub fn new(ttl: Duration) -> Self {
+    /// `cache_ttl` = 0 disables the repeat-approval cache.
+    pub fn new(ttl: Duration, cache_ttl: Duration) -> Self {
         let mut key = [0u8; 32];
         getrandom::getrandom(&mut key).expect("OS random source for approval signing key");
         Self {
@@ -93,7 +101,35 @@ impl ApprovalGate {
                 .expect("32-byte key meets the minimum signing-key length"),
             ttl,
             consumed: Mutex::new(HashMap::new()),
+            cache_ttl,
+            grants: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// True when an earlier accepted approval still exempts this exact call
+    /// (same principal + fingerprint) from re-prompting. Always false when the
+    /// cache is disabled (`cache_ttl` = 0). Expired entries are dropped here.
+    pub fn cached_approval(&self, principal: &str, fingerprint: &str) -> bool {
+        if self.cache_ttl.is_zero() {
+            return false;
+        }
+        let mut grants = self.grants.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        grants.retain(|_, expiry| *expiry > now);
+        grants
+            .get(&(principal.to_string(), fingerprint.to_string()))
+            .is_some()
+    }
+
+    /// Record an accepted approval so the same call by the same principal skips
+    /// the popup until `cache_ttl` elapses. No-op when the cache is disabled.
+    pub fn remember_approval(&self, principal: &str, fingerprint: &str) {
+        if self.cache_ttl.is_zero() {
+            return;
+        }
+        let expiry = Instant::now() + self.cache_ttl;
+        let mut grants = self.grants.lock().unwrap_or_else(|e| e.into_inner());
+        grants.insert((principal.to_string(), fingerprint.to_string()), expiry);
     }
 
     /// Build the marker payload for an `ask` verdict. `command` is the raw
@@ -193,7 +229,11 @@ mod tests {
     use super::*;
 
     fn gate() -> ApprovalGate {
-        ApprovalGate::new(Duration::from_secs(300))
+        ApprovalGate::new(Duration::from_secs(300), Duration::ZERO)
+    }
+
+    fn gate_with_cache(cache_ttl: Duration) -> ApprovalGate {
+        ApprovalGate::new(Duration::from_secs(300), cache_ttl)
     }
 
     fn responses(action: &str) -> Value {
@@ -307,7 +347,7 @@ mod tests {
 
     #[test]
     fn expired_state_is_rejected() {
-        let g = ApprovalGate::new(Duration::from_millis(1));
+        let g = ApprovalGate::new(Duration::from_millis(1), Duration::ZERO);
         let s = sealed(&g);
         std::thread::sleep(Duration::from_millis(20));
         assert!(matches!(
@@ -358,5 +398,63 @@ mod tests {
         ] {
             assert!(msg.contains(needle), "{msg}");
         }
+    }
+
+    // ── 重复审批缓存（cache_ttl）──
+
+    #[test]
+    fn cache_disabled_by_default_is_one_time() {
+        let g = gate(); // cache_ttl = 0
+        g.remember_approval("alice", "sha256:abc");
+        assert!(!g.cached_approval("alice", "sha256:abc"));
+    }
+
+    #[test]
+    fn cache_hit_after_accept() {
+        let g = gate_with_cache(Duration::from_secs(3600));
+        assert!(!g.cached_approval("alice", "sha256:abc"));
+        g.remember_approval("alice", "sha256:abc");
+        assert!(g.cached_approval("alice", "sha256:abc"));
+    }
+
+    #[test]
+    fn cache_misses_different_fingerprint() {
+        let g = gate_with_cache(Duration::from_secs(3600));
+        g.remember_approval("alice", "sha256:abc");
+        assert!(!g.cached_approval("alice", "sha256:other"));
+    }
+
+    #[test]
+    fn cache_is_per_principal() {
+        let g = gate_with_cache(Duration::from_secs(3600));
+        g.remember_approval("alice", "sha256:abc");
+        assert!(!g.cached_approval("bob", "sha256:abc"));
+    }
+
+    #[test]
+    fn cache_expires() {
+        let g = gate_with_cache(Duration::from_millis(1));
+        g.remember_approval("alice", "sha256:abc");
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!g.cached_approval("alice", "sha256:abc"));
+    }
+
+    #[test]
+    fn accept_via_verify_retry_populates_cache() {
+        let g = gate_with_cache(Duration::from_secs(3600));
+        let s = sealed(&g);
+        g.verify_retry(&s, &responses("accept"), "alice", "exec", "sha256:abc")
+            .unwrap();
+        g.remember_approval("alice", "sha256:abc");
+        assert!(g.cached_approval("alice", "sha256:abc"));
+    }
+
+    #[test]
+    fn decline_does_not_populate_cache() {
+        let g = gate_with_cache(Duration::from_secs(3600));
+        let s = sealed(&g);
+        let _ = g.verify_retry(&s, &responses("decline"), "alice", "exec", "sha256:abc");
+        // decline 不调用 remember_approval（调用方只在 accept 时记），缓存仍空
+        assert!(!g.cached_approval("alice", "sha256:abc"));
     }
 }

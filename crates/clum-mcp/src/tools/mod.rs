@@ -734,6 +734,10 @@ pub async fn execute_tool(
                                 &eval.fingerprint,
                             ) {
                                 Ok(()) => {
+                                    // Remember this acceptance so the same call
+                                    // by the same principal skips the popup until
+                                    // cache_ttl elapses (no-op when cache disabled).
+                                    gate.remember_approval(&principal, &eval.fingerprint);
                                     audit_flagged(
                                     ctx,
                                     clum_core::types::AuditAction::CommandAllowed,
@@ -823,6 +827,30 @@ pub async fn execute_tool(
                                     ));
                                 }
                             }
+                        }
+                        // Repeat-approval cache: an earlier accepted approval for
+                        // this exact call (same principal + fingerprint) exempts it
+                        // from re-prompting until cache_ttl elapses. Audited as
+                        // approval=cached so the exemption stays traceable.
+                        if gate.cached_approval(&principal, &eval.fingerprint) {
+                            audit_flagged(
+                                ctx,
+                                clum_core::types::AuditAction::CommandAllowed,
+                                host,
+                                "",
+                                None,
+                                &format!(
+                                    "approval=cached source={source} scope={approval_host} cmd={}",
+                                    eval.display
+                                ),
+                                false,
+                                None,
+                                true,
+                                0,
+                                None,
+                            )
+                            .await;
+                            break 'verdict;
                         }
                         if req.client_supports_form {
                             // First call: hand the transport a popup request. The
@@ -1991,6 +2019,7 @@ reason = "service change needs confirmation"
             clum_command_kb::RuleSet::from_toml_str(ASK_RULE_TOML).expect("rule set parses");
         ctx.approval = Some(Arc::new(crate::approval::ApprovalGate::new(
             std::time::Duration::from_secs(300),
+            std::time::Duration::ZERO,
         )));
         *ctx.approval_request.lock().unwrap() = crate::approval::ApprovalRequest {
             client_supports_form: supports_form,
@@ -2117,6 +2146,49 @@ reason = "service change needs confirmation"
             .as_str()
             .unwrap()
             .contains("already used"));
+    }
+
+    #[tokio::test]
+    async fn cached_approval_skips_popup_for_same_call() {
+        let (mut ctx, _tmp) = approval_ctx(true).await;
+        // Enable the repeat-approval cache on this gate.
+        ctx.approval = Some(Arc::new(crate::approval::ApprovalGate::new(
+            std::time::Duration::from_secs(300),
+            std::time::Duration::from_secs(3600),
+        )));
+        // First call → popup; accept it.
+        let marker = execute_tool(&ctx, "exec", ask_args(), &mut progress())
+            .await
+            .unwrap();
+        let state = marker[crate::approval::APPROVAL_MARKER]["request_state"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        *ctx.approval_request.lock().unwrap() = crate::approval::ApprovalRequest {
+            client_supports_form: true,
+            input: Some((
+                state,
+                json!({ crate::approval::APPROVAL_KEY: { "action": "accept" } }),
+            )),
+        };
+        let _ = execute_tool(&ctx, "exec", ask_args(), &mut progress()).await;
+        // Same call again, NO retry input: the cache must let it through without
+        // a popup marker and without COMMAND_DENIED (reaches execution / transport).
+        *ctx.approval_request.lock().unwrap() = crate::approval::ApprovalRequest {
+            client_supports_form: true,
+            input: None,
+        };
+        let result = execute_tool(&ctx, "exec", ask_args(), &mut progress()).await;
+        match result {
+            Ok(v) => {
+                assert!(
+                    v.get(crate::approval::APPROVAL_MARKER).is_none(),
+                    "cached call must not re-prompt: {v}"
+                );
+                assert_ne!(v["error_code"], json!("COMMAND_DENIED"), "cached: {v}");
+            }
+            Err(_) => { /* execution reached, no bridge */ }
+        }
     }
 
     #[tokio::test]

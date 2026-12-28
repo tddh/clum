@@ -95,6 +95,12 @@ pub struct ApprovalSettings {
     /// cannot be replayed much later.
     #[serde(default = "default_approval_ttl_secs")]
     pub ttl_secs: u64,
+    /// How long an accepted approval exempts the SAME call (exact fingerprint,
+    /// same principal) from re-prompting. 0 = disabled (one-time approval, the
+    /// historical behaviour). Bounded to one day so a single approval cannot
+    /// grant a permanent exemption. In-memory: a restart clears the cache.
+    #[serde(default)]
+    pub cache_ttl_secs: u64,
 }
 
 fn default_approval_ttl_secs() -> u64 {
@@ -106,6 +112,7 @@ impl Default for ApprovalSettings {
         Self {
             enabled: false,
             ttl_secs: default_approval_ttl_secs(),
+            cache_ttl_secs: 0,
         }
     }
 }
@@ -118,6 +125,9 @@ impl ApprovalSettings {
         }
         if self.ttl_secs > 86_400 {
             anyhow::bail!("approval.ttl_secs must be at most 86400 (one day)");
+        }
+        if self.cache_ttl_secs > 86_400 {
+            anyhow::bail!("approval.cache_ttl_secs must be at most 86400 (one day)");
         }
         Ok(())
     }

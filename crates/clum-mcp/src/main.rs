@@ -206,6 +206,7 @@ async fn main() -> anyhow::Result<()> {
     let approval_gate = if file_config.approval.enabled {
         Some(Arc::new(approval::ApprovalGate::new(
             std::time::Duration::from_secs(file_config.approval.ttl_secs),
+            std::time::Duration::from_secs(file_config.approval.cache_ttl_secs),
         )))
     } else {
         None

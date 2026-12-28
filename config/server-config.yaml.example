@@ -157,3 +157,8 @@ token_ttl_hours: 24
 #   # How long the sealed approval stays valid (the user's thinking time).
 #   # One-time use is enforced in-memory; a restart invalidates all states.
 #   ttl_secs: 300
+#   # Repeat-approval cache: after a user accepts, the SAME call (exact command
+#   # fingerprint, same principal) skips the popup for this long. 0 = disabled
+#   # (one-time approval, every call prompts). Max 86400. In-memory; a restart
+#   # clears it. Different command / different principal still prompts.
+#   cache_ttl_secs: 3600

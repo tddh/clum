@@ -432,6 +432,12 @@ ask 命中
 - **载体由客户端选择，服务端不实现 url**：MCP 协议另有 url（带外）elicitation，
   但 clum 只发 form，不做 url 载体——审批用哪个工具/客户端由用户决定，服务端
   不提供载体开关（form 是唯一实现的载体）。
+- **重复审批缓存（`cache_ttl_secs`，默认 0 禁用）**：用户 accept 后，按
+  `(principal, fingerprint)` 记入内存缓存；有效期内**同一主体、同一精确命令指纹**
+  的调用免弹窗直接放行（审计 `approval=cached`）。粒度是精确指纹（tool+命令原文
+  +env/cwd/shell/kill），不是命令模式——批准 `systemctl restart nginx` 只免这条，
+  `restart mysql` 仍弹窗。不同主体不共享。上限 86400s，重启清空。只缓存 accept，
+  decline/deny 不进缓存。
 - `require_approval` 只把 `allow` 收紧为 `ask`，不能放宽 `deny`。
 
 ### 9.2 历史：旧 elicitation 与 CLI 兜底（2026-10 移除）
