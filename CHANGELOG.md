@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-28
+
 ### Added
 - **AST 危险结构检测（A5）**：引入 `tree-sitter-bash 0.25` + `tree-sitter 0.25`，重定向/heredoc 的 hazard 判定从手写词法扫描升级为 AST 语义判定（`normalize.rs::ast_redirect_markers`）。**fd 复制/关闭**（`2>&1`/`>&2`/`<&0`/`2>&-`）与 **here-string**（`<<<`）不再误标 Redirection——只读查询带 `2>&1` 不再被强制升 ask；**文件重定向**（`> file`/`>> file`/`&> file`/`< file`）仍标，引号内的 `>` 是 string 内容天然免疫；未闭合 heredoc 解析为 ERROR 仍 fail-closed 标 Heredoc。切段/包装器剥离/控制字符/引号保护逻辑不变，仅 hazard 判定精度升级。新增 3 个 AST 专项测试（重定向分类、引号/路径绕过归一、未闭合 heredoc），66 个 KB 测试全过。参考社区 telos_agent/OpenHands 的 AST 方案。
 - **deny 的 recovery_hint 升级为给模型的可操作指导**：`deny_payload` 的 hint 在原拒绝原因后附固定指导段——被拒后不要原样重试/换写法绕过，按原因调整（换只读等价命令、去掉复合命令被禁部分、高风险交管理员/人工确认）。目的是让模型自纠正，减少「卡住→用户介入」。不引入新 interceptor 层。
