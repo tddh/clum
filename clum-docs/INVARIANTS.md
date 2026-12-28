@@ -144,6 +144,7 @@
 8. **知识库是运行时可改的，但在 permissive 下仅作参考**：二进制内嵌的约 1,600 条（safe-chains 生成）在 permissive 模式下不影响裁决，标记为 legacy；`config/command-kb.toml` 是运行时覆盖文件（同名命令整条覆盖、可改 `default_effect`，`reload_config` 一起重载）。覆盖文件**缺失 = 用内嵌默认值**（正常）；**存在但解析失败 = 启动失败**（fail-closed）。`read_only` 标注继续服务 `command:read`。`--command-kb` / `command_kb_file` 可改路径。
 9. **批准是一次性消费（A1）**：requestState 内含 nonce，验签过门即消费（内存集合，TTL×2 清理，重启即失效）；**指纹比对在消费之前**，错配命令的重试不烧合法批准。无持久 pending 表；审批决定写入命令事件 `detail` 入哈希链。
 10. **审批决定权在用户，不在 Agent（A1）**：Agent 不得替用户 Submit、不得伪造/复用重试凭证、被拒后不得绕过。安全边界仍是「agent key 的 capability 范围 + server 主机隔离 + agent 不以 root 运行」，审批是叠加的风险确认层。
+11. **危险结构按 AST 语义判定（A5）**：重定向/heredoc 的 hazard 由 `tree-sitter-bash` AST 判定（`normalize.rs::ast_redirect_markers`），不是词法匹配。**fd 复制/关闭**（`2>&1`/`>&2`/`<&0`/`2>&-`，目标是 fd 编号或 `-`）与 **here-string**（`<<<`）不写盘，**不标** Redirection；**文件重定向**（`> file`/`>> file`/`&> file`/`< file`，目标是 word/string）标 Redirection；引号内的 `>` 是 `string` 内容，天然不标。命令替换（`$()`/反引号/进程替换）与控制字符仍由词法层标。**未闭合 heredoc 解析为 ERROR 仍 fail-closed 标 Heredoc**。切段/包装器剥离/引号保护逻辑不变，仅 hazard 判定精度升级。历史误伤：`role list 2>&1` 曾因 `2>&1` 被词法当 Redirection 强制升 ask。
 
 ## 15. 角色能力授权（P0）
 
