@@ -167,18 +167,22 @@ fn scan_markers(input: &str) -> Vec<Marker> {
             }
             if c == b'>' || c == b'<' {
                 let len = if rest.starts_with(">>") { 2 } else { 1 };
-                // 跳过 fd 重定向尾部（>&1 / >&2），避免其 "&" 被误判为分隔符
-                let mut advance = len;
                 let tail = &rest[len..];
+                // fd 复制（`2>&1` / `>&2` / `<&0`）只是把一个描述符指向另一个，
+                // **不写盘、不读额外文件**，不是危险结构。若把它当 Redirection，
+                // `cmd 2>&1` 这类日常写法会被强制升 ask，制造审批噪声。
+                // 仅当 `&` 后是数字（fd 复制）时跳过 hazard；`> file` / `>&-`
+                // （关闭 fd）/ `> /dev/x` 等仍按 Redirection 处理。
                 if tail.starts_with('&') && tail[1..].starts_with(|ch: char| ch.is_ascii_digit()) {
-                    advance = len + 2;
+                    i += len + 2;
+                    continue;
                 }
                 markers.push(Marker {
                     pos: i,
-                    len: advance,
+                    len,
                     kind: MarkerKind::Hazard(Hazard::Redirection),
                 });
-                i += advance;
+                i += len;
                 continue;
             }
         }
@@ -427,6 +431,36 @@ mod tests {
         assert_eq!(out.commands.len(), 1);
         assert_eq!(out.commands[0].program, "echo");
         assert!(out.commands[0].hazards.contains(&Hazard::Redirection));
+    }
+
+    /// fd 复制（`2>&1` / `>&2` / `<&0`）不写盘，不是危险结构；
+    /// 文件重定向（`> file` / `>> file`）与关闭 fd（`>&-`）仍是。
+    /// 历史误伤：`clum-mcp role list 2>&1` 因 `2>&1` 被升 ask，只读查询也弹窗。
+    #[test]
+    fn fd_duplication_is_not_a_hazard() {
+        for cmd in [
+            "clum-mcp role list 2>&1",
+            "cmd >&2",
+            "cmd <&0",
+            "cmd 2>&1 | head",
+        ] {
+            let out = normalize(cmd).unwrap();
+            assert!(
+                !out.commands
+                    .iter()
+                    .any(|c| c.hazards.contains(&Hazard::Redirection)),
+                "`{cmd}` 的 fd 复制不应是 Redirection hazard"
+            );
+        }
+        for cmd in ["echo hi > /etc/passwd", "echo hi >> log", "cmd 2>&-"] {
+            let out = normalize(cmd).unwrap();
+            assert!(
+                out.commands
+                    .iter()
+                    .any(|c| c.hazards.contains(&Hazard::Redirection)),
+                "`{cmd}` 应仍是 Redirection hazard"
+            );
+        }
     }
 
     #[test]

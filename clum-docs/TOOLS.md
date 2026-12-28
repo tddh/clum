@@ -50,9 +50,9 @@
 | `REFUSED_STATE` | exec 安全检查拒绝（终端非 ready），`error` 含具体恢复建议 |
 | `CLI_FAILED` | bridge 端 rmux CLI 回退失败：检查 rmux 安装完整性（`rmux list-commands`） |
 | `PROTOCOL_ERROR` | 桥侧帧协议错误（不应发生）：检查 bridge 版本是否过旧，考虑升级 |
-| `COMMAND_DENIED` | 命令被规则硬拒绝：**不要重试**，看 `rule_id`/`recovery_hint`，改用只读等价命令 |
-| `APPROVAL_REQUIRED` | **历史（2026-10 移除）**：permissive 下不再产生；strict 下 `ask` 直接返回 `COMMAND_DENIED` |
-| `APPROVAL_INVALID` | **历史（2026-10 移除）**：审批运行时已删除，仅旧日志中可见 |
+| `COMMAND_DENIED` | 命令被规则硬拒绝，或审批被 Decline/Cancel/无 form 能力/重放/指纹错配拒绝：**不要重试**，看 `rule_id`/`recovery_hint` |
+| `APPROVAL_REQUIRED` | **历史（2026-10 移除）**：旧审批错误码，仅旧日志中可见；A1 审批走 form 弹窗（`InputRequiredResult`），不再产生此码 |
+| `APPROVAL_INVALID` | **历史（2026-10 移除）**：仅旧日志中可见 |
 | `UNKNOWN` | 未分类错误，看 `error` 详情 |
 
 > 错误码由 MCP 与 bridge 共用 `clum_core::error_code` 分类器产生：bridge 响应出口自动注入 `error_code`，旧 bridge（无注入）由 MCP 侧消息分类兜底，两者结果一致。`REFUSED_STATE` 例外——由 MCP 层在 exec 安全检查拒绗时特判注入，不在共享分类器内。
@@ -975,17 +975,19 @@ clum-mcp audit cleanup [--db <path>] [--older-than <days>] [--max-size <mb>]
 |---|---|---|
 | allow | 正常执行（无额外字段） | — |
 | deny | `{"ok":false,"error_code":"COMMAND_DENIED","rule_id":"...","recovery_hint":"..."}` | **不要重试、不要换写法绕过**；看 `rule_id`，确属误伤时请管理员调整 `config/command-rules.toml` |
+| ask（审批开启） | `InputRequiredResult`（form 弹窗） | 由**用户本人**在 Agent UI 决定 Submit/Decline；不替用户决定、被拒不绕过、不伪造重试凭证 |
 
-策略模式（`server-config.yaml: command_policy`）：
+`ask` 的处置取决于 `approval.enabled`（`server-config.yaml`）：
 
-| 模式 | `ask` 语义 | 人工确认 |
+| 审批 | `ask` 语义 | 人工确认 |
 |---|---|---|
-| `permissive`（默认） | 视为 allow | 无 |
-| `strict` | 视为 deny（`COMMAND_DENIED`） | 无 |
+| `enabled=true`（A1） | form 弹窗（MRTR，仅 HTTP）：Submit 执行 / Decline·Cancel 拒绝 / 无 form 能力 fail-closed | 有（用户本人） |
+| `enabled=false`（默认）+ `permissive` | 视为 allow | 无 |
+| `enabled=false` + `strict` | 视为 deny（`COMMAND_DENIED`） | 无 |
 
-审批运行时已于 2026-10 移除：`APPROVAL_REQUIRED` / `APPROVAL_INVALID` / `approval_id` / `pending_approvals` 不再产生，仅作为历史错误码出现在旧日志中。裁决在权限层（`authorize` 的 capability + resource selector 判定）之后生效——规则不能授予权限层已拒绝的访问。
+旧错误码 `APPROVAL_REQUIRED` / `APPROVAL_INVALID` / `approval_id` / `pending_approvals` 已于 2026-10 移除，仅出现在旧日志中；A1 审批决定写入命令事件 `detail` 入审计链。裁决在权限层（`authorize` 的 capability + resource selector 判定）之后生效——规则不能授予权限层已拒绝的访问。
 
-> **`require_approval` 升格**：`clum-mcp role grant … --require-approval` 命中的 grant 会把原本 `allow` 的调用升格为 `ask`；permissive 下仍放行，strict 下拒绝。`deny` 不会被放宽。
+> **`require_approval` 升格**：`clum-mcp role grant … --require-approval` 命中的 grant 会把原本 `allow` 的调用升格为 `ask`；审批开启走弹窗，关闭时 permissive 放行、strict 拒绝。`deny` 不会被放宽。
 >
 > **`command:read`**：只读执行能力。只放行 `exec`/`batch_exec` 中被显式标记为只读且最终 `Allow` 的命令；未标记、未知、危险结构/flag、`sudo`/`doas` 一律拒绝。规则 `allow` 不能提升为只读。
 
@@ -1006,7 +1008,7 @@ clum-mcp audit cleanup [--db <path>] [--older-than <days>] [--max-size <mb>]
 |---|---|
 | `paste_buffer` | 内容在远端 paste buffer，服务端拿不到 |
 
-`paste_buffer` 默认不裁决（否则每次粘贴都被拦，闸门会被运维关掉），但 `config/command-rules.toml` 里按 `tool` 限定的规则对它**确实生效**——取消注释示例规则即可强制 `deny`。审批运行时已移除，它不再参与人工批准。
+`paste_buffer` 默认不裁决（否则每次粘贴都被拦，闸门会被运维关掉），但 `config/command-rules.toml` 里按 `tool` 限定的规则对它**确实生效**——取消注释示例规则即可强制 `deny` 或 `ask`（审批开启时 `ask` 走弹窗，指纹为 `sha256(tool+args)`）。
 
 > `respawn_pane` / `split_pane_with` 带 `command` 时是**真实执行载荷**，已纳入裁决；**不带 `command` 的 `respawn_pane` 会重跑 pane 既有进程规格**——permissive 下放行，strict 下拒绝。`cmd_escape` 的参数是 rmux CLI（tmux 兼容命令面，可能触达 shell），按命令文本评估；未收录的 rmux 子命令同样按策略模式处理。管理员可用 `deny` 规则收紧这些通道。
 

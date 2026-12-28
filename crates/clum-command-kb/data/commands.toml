@@ -693,22 +693,88 @@ source = "manual(clum): 可挂载/覆盖文件系统视图"
 [[command]]
 name = "clum-mcp"
 effect = "ask"
-source = "manual(clum): 仅只读子命令放行；approve/deny 必须由人类执行"
+source = "manual(clum): 仅只读子命令放行；策略写/凭据管理必须由人类执行"
+  # ── 只读查询（list/explain/verify/stats/query）→ allow ──
   [[command.subcommand]]
   name = ["approval", "list"]
   mode = "sequence"
   effect = "allow"
   [[command.subcommand]]
+  name = ["role", "list"]
+  mode = "sequence"
+  effect = "allow"
+  read_only = true
+  [[command.subcommand]]
+  name = ["principal", "list"]
+  mode = "sequence"
+  effect = "allow"
+  read_only = true
+  [[command.subcommand]]
+  name = ["policy", "explain"]
+  mode = "sequence"
+  effect = "allow"
+  read_only = true
+  [[command.subcommand]]
+  name = ["agent", "list"]
+  mode = "sequence"
+  effect = "allow"
+  read_only = true
+  [[command.subcommand]]
+  name = ["bridge", "list"]
+  mode = "sequence"
+  effect = "allow"
+  read_only = true
+  [[command.subcommand]]
+  name = ["audit", "query"]
+  mode = "sequence"
+  effect = "allow"
+  read_only = true
+  [[command.subcommand]]
   name = ["audit", "verify"]
   mode = "sequence"
   effect = "allow"
+  read_only = true
   [[command.subcommand]]
   name = ["audit", "stats"]
   mode = "sequence"
   effect = "allow"
+  read_only = true
+  # ── 各子命令 --help（只读用法说明）→ allow ──
+  [[command.subcommand]]
+  name = ["role", "--help"]
+  mode = "sequence"
+  effect = "allow"
+  read_only = true
+  [[command.subcommand]]
+  name = ["principal", "--help"]
+  mode = "sequence"
+  effect = "allow"
+  read_only = true
+  [[command.subcommand]]
+  name = ["policy", "--help"]
+  mode = "sequence"
+  effect = "allow"
+  read_only = true
+  [[command.subcommand]]
+  name = ["agent", "--help"]
+  mode = "sequence"
+  effect = "allow"
+  read_only = true
+  [[command.subcommand]]
+  name = ["bridge", "--help"]
+  mode = "sequence"
+  effect = "allow"
+  read_only = true
+  [[command.subcommand]]
+  name = ["audit", "--help"]
+  mode = "sequence"
+  effect = "allow"
+  read_only = true
   [[command.subcommand]]
   name = ["--help"]
   effect = "allow"
+  # 注：role grant/bind/unbind、principal set-display、agent add/rotate/revoke、
+  # bridge add/remove 等写操作不在此列，命中本体默认 ask（审批开启时弹窗）。
 
 [[command]]
 name = "clum-cli"

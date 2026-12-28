@@ -50,8 +50,9 @@ enum RoleCommand {
         /// Comma-separated capability verbs, e.g. command:exec,file:read.
         #[arg(long, value_delimiter = ',')]
         actions: Vec<String>,
-        /// Tighten matching calls from allow to ask. Blocks only under
-        /// `command_policy: strict`; permissive still executes. No human approval.
+        /// Tighten matching calls from allow to ask. With approval.enabled=true
+        /// the ask goes to a form popup (Submit to execute); with approval off,
+        /// permissive executes and strict blocks. Never loosens a deny.
         #[arg(long)]
         require_approval: bool,
     },

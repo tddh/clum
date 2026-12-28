@@ -20,8 +20,10 @@ ca_cert: "/etc/clum/ca.crt"
 hosts_file: "/etc/clum/hosts.yaml"
 
 # ─── Command policy ───
+# Applies when approval is DISABLED (the default). With approval.enabled=true,
+# `ask` goes to a form popup instead of being collapsed (see the approval block).
 # permissive (default): unknown commands run; only explicit deny rules block
-# (see config/command-rules.toml). No human approval channel.
+# (see config/command-rules.toml); `ask` is treated as allow.
 # strict: legacy three-state semantics; `ask` fails closed (deny).
 command_policy: permissive
 

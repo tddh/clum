@@ -1,7 +1,10 @@
 # clum 权限模型设计：从「主机分组」到「主体 × 角色 × 能力」
 
-> **2026-10 变更**：审批运行时（elicitation / `approval_id` / server CLI）已移除；
-> 全文涉及审批的描述（§4.4、§5、§6、§10、§11、§13、§15）均为历史记录，当前语义见 §6.3。
+> **2026-10 变更**：旧审批运行时（server-initiated elicitation / `approval_id` / server CLI）已移除；
+> 全文涉及审批的描述（§4.4、§5、§6、§10、§11、§13、§15）均为历史记录。
+> **2026-12-28 更新（A1）**：审批以 **form elicitation + MRTR** 重建（`approval.enabled`，
+> 默认关闭），机制与旧版不同——现行语义见 [`authorization-model.md`](authorization-model.md) §9
+> 与 [`INVARIANTS.md`](INVARIANTS.md) §14，本文不再描述现行审批。
 >
 > 状态：**P0/P1/P2 已实施（2026-10-20）**。P1：elicitation、HTTP `/recordings`
 > capability、无 host 工具 role-selector 过滤。P2：`command:read` 只读执行。

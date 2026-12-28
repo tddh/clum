@@ -555,6 +555,49 @@ effect = "deny"
         );
     }
 
+    /// clum-mcp 只读查询子命令放行（list/explain/query/stats/verify 及 --help），
+    /// 策略写与凭据管理保持 ask。历史缺口：role list / principal list /
+    /// policy explain 曾落到本体默认 ask，审批开启后只读查询也弹窗。
+    #[test]
+    fn clum_mcp_readonly_queries_allow_writes_ask() {
+        let kb = KnowledgeBase::builtin().unwrap();
+        let args = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+
+        for sub in [
+            &["role", "list"][..],
+            &["principal", "list"][..],
+            &["policy", "explain"][..],
+            &["agent", "list"][..],
+            &["bridge", "list"][..],
+            &["audit", "query"][..],
+            &["audit", "stats"][..],
+            &["audit", "verify"][..],
+            &["role", "--help"][..],
+            &["principal", "--help"][..],
+        ] {
+            let (effect, _, read_only) = kb.lookup_with_meta("clum-mcp", &args(sub));
+            assert_eq!(effect, Effect::Allow, "clum-mcp {} 应放行", sub.join(" "));
+            assert!(read_only, "clum-mcp {} 应标记只读", sub.join(" "));
+        }
+
+        for sub in [
+            &["role", "grant"][..],
+            &["role", "bind"][..],
+            &["role", "unbind"][..],
+            &["principal", "set-display"][..],
+            &["agent", "add"][..],
+            &["agent", "revoke"][..],
+            &["bridge", "add"][..],
+        ] {
+            assert_eq!(
+                kb.lookup("clum-mcp", &args(sub)).0,
+                Effect::Ask,
+                "clum-mcp {} 是写操作，必须保持 ask",
+                sub.join(" ")
+            );
+        }
+    }
+
     /// 文档中的知识库条数必须与 `builtin()` 的实际条数一致。
     /// 历史漂移：README 写 1,663（三层加和未去重），实际是 1,594。
     #[test]

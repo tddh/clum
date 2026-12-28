@@ -134,23 +134,23 @@
 > **2026-10 变更**：旧审批运行时移除（`approvals` 模块、`clum-mcp approval`、`approval_id`）。
 > **2026-12-28 重建（A1）**：`approval.enabled=true` 时 `ask` 走 MCP form elicitation 弹窗（MRTR，仅 HTTP 路径）：Agent 展示风险（命令/主机/规则/发起人），Submit 才执行，Decline/Cancel 拒绝；requestState 由 rmcp HMAC 签名（TTL 可配），绑定 principal+tool+调用指纹，一次性消费（内存 nonce，重启即失效）；客户端未声明 form 能力时 fail-closed 拒绝并给指引，绝不静默放行。默认 `enabled=false`：permissive 把 `ask` 视为放行、strict 直接拒绝，与历史行为逐字节一致。stdio 无 MRTR，开启时打 warn 并保持拒绝。命令规则是**防误操作护栏，不是安全边界**。
 
-1. **默认放行（permissive）**：未知命令、KB 的 `ask`、解析失败全部放行；只有 `config/command-rules.toml` 的显式 `deny` 拦截。`strict` 模式下 `ask` → `deny`（fail-closed）。`KbFile.default_effect` 是 `Option<Effect>`，运行期 overlay 可以覆盖（`merge_overlay_str`），`config/command-kb.toml` 用 `default_effect = "allow"` 表达 permissive 默认值。
+1. **默认放行（permissive，审批关闭时）**：未知命令、KB 的 `ask`、解析失败全部放行；只有 `config/command-rules.toml` 的显式 `deny` 拦截。`strict` 模式下 `ask` → `deny`（fail-closed）。**审批开启（`approval.enabled=true`）时 `ask` 不再折叠**，必达 form 弹窗门（见 §14 抬头与第 3 条）。`KbFile.default_effect` 是 `Option<Effect>`，运行期 overlay 可以覆盖（`merge_overlay_str`），`config/command-kb.toml` 用 `default_effect = "allow"` 表达 permissive 默认值。
 2. **聚合取最严**：复合命令按 `Deny > Ask > Allow` 取最严，由 `clum-command-kb` 的 `Effect` 派生 `Ord` + `max()` 保证，不是调用方约定。**多主机同理**：`batch_exec` 的每个目标主机组各评估一次，跨组取最严，因此"任一主机命中严规则"即整体从严。**主机组未知时**：`deny` / `ask` 规则仍然匹配（从严，避免组信息缺失导致 prod 规则失效）；组限定的 `allow` 规则**跳过**（否则 `host_group=["dev"] allow` 会放行所有组未知主机），回落到知识库（未知 → `ask`）。
-3. **无审批通道**：`clum-mcp approval` CLI、`approvals` 表写入、MCP elicitation、`approval_id` 参数均已移除。`strict` 下 `ask` 直接拒绝；`permissive` 下放行。工具面维持 68 个不变。
+3. **审批通道（A1）**：旧 `clum-mcp approval` CLI、`approvals` 表、`approval_id` 已移除；现行审批是 `approval.enabled=true` 时的 form elicitation + MRTR（仅 HTTP）。开启时 `ask` → 弹窗，Submit 才执行、Decline/Cancel 拒绝、无 form 能力 fail-closed；关闭时退回 `strict` 拒绝 / `permissive` 放行。工具面维持 68 个不变。
 4. **规则热重载失败保留旧规则**：绝不因配置解析错误退化为「无规则」。
-5. **权限优先**：`authorize`（P0 capability + resource selector 判定，见 §15）先于规则裁决执行；规则**不能**授予权限层已拒绝的访问。`require_approval` 只把 `allow` 收紧为 `ask`（permissive 下仍放行、strict 下拒绝），不能放宽 `deny`。
+5. **权限优先**：`authorize`（P0 capability + resource selector 判定，见 §15）先于规则裁决执行；规则**不能**授予权限层已拒绝的访问。`require_approval` 只把 `allow` 收紧为 `ask`（审批开启走弹窗；关闭时 permissive 放行、strict 拒绝），不能放宽 `deny`。
 6. **覆盖边界是显式的，且由测试守护**：被裁决的工具 = `extract_command` 覆盖的 **10 个**（`exec`/`shell_command`/`batch_exec` 读 `command`，`send_keys`/`batch_send_keys`/`broadcast_keys` 读 `keys`，`send_text` 读 `text`，`respawn_pane`/`split_pane_with` 读 `command`+`args`，`cmd_escape` 读 rmux CLI 参数）。`paste_buffer` 的内容在远端缓冲区、默认不裁决，但按 `tool` 限定的规则对它**确实生效**（指纹为 `sha256(tool+args)`）。**带 `command` 的 `respawn_pane` 与不带 command 的 bare respawn 都 fail-closed 到 `ask`**（后者会重跑既有进程规格，可能重放已批准命令）。**覆盖集由 `every_payload_tool_is_adjudicated_or_whitelisted` 从 schema 自动校验**：新增任何带 `command`/`keys`/`text`/`args` 的工具却忘记登记，测试立即失败——不再依赖人工清单（历史教训：`broadcast_keys`、`split_pane_with`、`respawn_pane` 均曾因此漏网，真正的绕过永远出现在过滤器覆盖不到的地方）。
 7. **评估对象必须等于执行对象**：任何在执行前会做解码/展开的参数，必须在**裁决之前**完成一次（`normalize_payload_args`），执行侧不得再次解码。`send_keys` 族的 `\x0a` 曾让 `ls \x0arm -rf /` 被判 allow 却执行两条命令；`unescape_keys` 不幂等，因此「入口解码 + 执行侧不解码」是唯一正确形态。
 8. **知识库是运行时可改的，但在 permissive 下仅作参考**：二进制内嵌的约 1,600 条（safe-chains 生成）在 permissive 模式下不影响裁决，标记为 legacy；`config/command-kb.toml` 是运行时覆盖文件（同名命令整条覆盖、可改 `default_effect`，`reload_config` 一起重载）。覆盖文件**缺失 = 用内嵌默认值**（正常）；**存在但解析失败 = 启动失败**（fail-closed）。`read_only` 标注继续服务 `command:read`。`--command-kb` / `command_kb_file` 可改路径。
-9. ~~放行是一次性消费~~ **（历史，已失效）**：审批运行时已在 2026-10 移除，`pending_approvals` 表不再读写；审计枚举 `ApprovalRequested` / `ApprovalDecided` 仅为历史记录保留。
-10. ~~审批归因不是强认证~~ **（历史，已失效）**：不再存在人工批准路径；安全边界改为「agent key 的 capability 范围 + server 主机隔离 + agent 不以 root 运行」。
+9. **批准是一次性消费（A1）**：requestState 内含 nonce，验签过门即消费（内存集合，TTL×2 清理，重启即失效）；**指纹比对在消费之前**，错配命令的重试不烧合法批准。无持久 pending 表；审批决定写入命令事件 `detail` 入哈希链。
+10. **审批决定权在用户，不在 Agent（A1）**：Agent 不得替用户 Submit、不得伪造/复用重试凭证、被拒后不得绕过。安全边界仍是「agent key 的 capability 范围 + server 主机隔离 + agent 不以 root 运行」，审批是叠加的风险确认层。
 
 ## 15. 角色能力授权（P0）
 
 1. **默认拒绝**：已 materialise 的 principal 没有匹配 grant → 拒绝；空绑定同样拒绝。
 2. **迁移等价**：已有 key 自动绑定 legacy role；运行期未 materialise 的新 key 走 `legacy_fallback`，复刻旧 group 规则。
 3. **绑定权威**：显式 `bind/unbind` 后以 DB 为准；`unbind` 清空绑定不会被重启迁移恢复。
-4. **能力先于命令解析**：无 `command:exec` / `command:read` 的 principal 不进入命令规则引擎；`require_approval` 命中时把 `allow` 收紧为 `ask`（permissive 下仍放行、strict 下拒绝），不能放宽 `deny`。
+4. **能力先于命令解析**：无 `command:exec` / `command:read` 的 principal 不进入命令规则引擎；`require_approval` 命中时把 `allow` 收紧为 `ask`（审批开启走弹窗；关闭时 permissive 放行、strict 拒绝），不能放宽 `deny`。
 5. **映射完备**：68 个工具全部有 capability；新增工具漏映射时 `capability::tests` 失败。
 6. **加载失败保留旧快照**：策略解析失败绝不退化为全放行（旧快照继续服务）。
 7. **策略写是人类通道**：`clum-mcp role grant/bind/unbind` 只能在 server 本机 shell 执行；CLI 不在 MCP 请求内，无法 elicitation；所有变更写入审计哈希链。
@@ -159,7 +159,7 @@
 10. **全局能力必须用全局 grant**：`config:reload` / `policy:write` 没有目标主机，组/labels/name 作用域的 grant 不能授权它们（判定要求 selector 为 `all`）。
 11. **内置 grant 不可编辑**：`builtin:*`（admin 全权、legacy-*）拒绝 CLI 改写；legacy role 整体由迁移维护。
 12. **只读执行是白名单，不是强隔离**：`command:read` 只放行 `exec`/`batch_exec` 中被显式标记 `read_only=true` 且最终 `Allow` 的命令；未标记/未知/危险结构/危险 flag/`sudo`/`doas` 一律非只读；规则 `allow` 不能提权；非只读命令直接拒绝，不进入审批。
-13. ~~elicitation 只覆盖 MCP 请求内的 ask~~ **（历史，2026-10 移除）**：审批运行时已删除，`ask` 由 `command_policy` 处理（permissive 放行 / strict 拒绝）。
+13. **审批只覆盖 MCP 请求内的 ask（A1）**：`approval.enabled=true` 时 ask 走 form 弹窗（仅 HTTP/MRTR）；CLI relay 是长连接字节流，无法弹窗，`require_approval` 在 relay 连接建立时 fail-closed。审批关闭时 ask 由 `command_policy` 处理。
 
 **重审时机**：`command_policy` 默认值变更、新增 resource_type/selector 维度、或破坏性命令规则出现误判/绕过时。
 

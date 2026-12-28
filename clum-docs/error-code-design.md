@@ -226,9 +226,9 @@ json!({"ok": false, "error": ...})
 | `REFUSED_STATE` | exec 安全检查拒绝 | false | MCP `exec` precheck（refused 标记）——**非共享分类器常量**，MCP 侧 `error.rs` 硬编码注入 |
 | `CLI_FAILED` | rmux CLI 回退失败 | false | bridge CLI 回退 9 处（**新增**） |
 | `PROTOCOL_ERROR` | 帧协议错误 | false | bridge proxy.rs（**新增**） |
-| `COMMAND_DENIED` | 命令被规则硬拒绝 | false | MCP 规则引擎（`tools/rules.rs` deny 命中） |
-| `APPROVAL_REQUIRED` | **历史（2026-10 移除）**：permissive 下不再产生；strict 下 `ask` 返回 `COMMAND_DENIED` | false | 审批运行时已删除，仅旧日志兼容 |
-| `APPROVAL_INVALID` | **历史（2026-10 移除）** | false | 审批运行时已删除 |
+| `COMMAND_DENIED` | 命令被规则硬拒绝，或审批被拒（Decline/Cancel/无 form 能力/重放/指纹错配） | false | MCP 规则引擎（`tools/rules.rs` deny 命中）+ A1 审批门（`approval.rs`） |
+| `APPROVAL_REQUIRED` | **历史（2026-10 移除）**：A1 审批走 form 弹窗（`InputRequiredResult`），不再产生此码 | false | 仅旧日志兼容 |
+| `APPROVAL_INVALID` | **历史（2026-10 移除）** | false | 仅旧日志兼容 |
 | `UNKNOWN` | 未分类兜底 | false | 其余 |
 
 ---

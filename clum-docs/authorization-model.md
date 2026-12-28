@@ -21,9 +21,9 @@
 | 策略热加载（revision + ≤1s 节流），失败保留旧快照 | `policy.rs` |
 | `role list/grant/bind/unbind`、`policy explain` | `policy_cli.rs` |
 | CLI relay 按 purpose 判定 capability（term/forward/push/pull/list） | `quic_server.rs` |
-| `require_approval` 升级为 `ask`（permissive 放行 / strict 拒绝） | `tools/mod.rs::escalate_to_ask` |
+| `require_approval` 升级为 `ask`（审批关闭时 permissive 放行 / strict 拒绝；开启时走弹窗） | `tools/mod.rs::escalate_to_ask` |
 | 策略变更写入审计哈希链 | `policy_cli.rs` |
-| elicitation 审批（2026-10 移除，**2026-12-28 以 form 弹窗重建**：`approval.enabled`，见 INVARIANTS §14） | ask 裁决 → Agent 弹窗，Submit 才执行 |
+| **form 弹窗审批（A1，2026-12-28）**：`approval.enabled=true` 时 ask → MCP form elicitation（MRTR），Submit 才执行 | `approval.rs` + `http_server.rs`，见 §9 与 INVARIANTS §14 |
 | HTTP `/recordings` 接入 `recording:read` + selector | `http_server.rs` 认证中间件 |
 | 无 host 工具按 role selector 过滤 | `tools/mod.rs::allowed_host_names` |
 | `command:read` 只读执行（白名单、默认拒绝） | `capability.rs` + `tools/mod.rs` + `clum-command-kb` |
@@ -35,7 +35,7 @@
 | 策略写仍为 server 本机 CLI | CLI 不在 MCP 请求内，不经过命令规则引擎；信任边界是 shell 访问权 | 设计约束 |
 | 命令分类依赖 KB 准确性 | `command:read` 只放行显式白名单，误判方向为拒绝 | 持续维护 |
 | 审计写失败不阻断操作 | 审计不是强制门；但失败**已不再静默**：结果带 `audit_warning`、`audit stats` 出计数。授权判定早于审计，不受影响 | 有意取舍，见 §13 |
-| 无人工审批通道 | permissive 放行 / strict 拒绝；命令规则仅作防误操作护栏 | 2026-10 决策 |
+| 审批依赖客户端 form 能力 | `approval.enabled=true` 时 ask 走弹窗；客户端未声明 form elicitation → fail-closed 拒绝（不静默放行）。审批关闭时退回 permissive 放行 / strict 拒绝 | A1，见 §9 |
 | OAuth 令牌吊销窗口 | 本地验签不查吊销：IdP 停用账号后令牌在 `exp` 前仍可用。用 `oauth.max_token_age_secs` 压缩窗口 | 已知边界，见 §4.4 |
 | CLI relay 不支持 OAuth | relay 是长连接字节流，无法在短寿命 JWT 过期时重新认证；继续用 API key | 有意设计 |
 
@@ -52,7 +52,7 @@ clum 的 68 个工具里，`exec` / `batch_exec` 是通用外壳：同一个 cap
 | 约束 | 对权限模型的含义 |
 |---|---|
 | **agent-first** | 日常操作由策略自动判定；只读、低风险命令不应逐条审批 |
-| **人类可选介入** | 人类只在策略写时出现；命令执行无人工审批 |
+| **人类可选介入** | 策略写由人类执行；命令执行默认自动，`approval.enabled` 开启后高风险（ask）操作经 Agent 弹窗由人确认 |
 | **双通道** | MCP 工具走完整判定；CLI relay 在连接建立时按 purpose 判定；两者共享 principal/policy |
 | **工具面 68 冻结** | 不新增专用工具；新能力通过 capability 表达 |
 | **默认拒绝** | 无匹配 grant → `FORBIDDEN`；未知命令 → permissive 放行 / strict 拒绝；只读未标记 → 拒绝 |
@@ -78,10 +78,13 @@ flowchart TD
   C -->|有授权| E["命令规则引擎<br/>normalize → KB + rules"]
   E -->|只读模式且非只读命令| RD["COMMAND_DENIED"]
   E -->|deny| D["COMMAND_DENIED"]
-  E -->|ask / require_approval| A["策略模式"]
+  E -->|ask / require_approval| A{"approval.enabled?"}
   E -->|allow| X["执行 + 审计"]
-  A -->|permissive| X
-  A -->|strict| D
+  A -->|开启| AP["form 弹窗<br/>Submit→执行 / Decline→拒绝"]
+  A -->|关闭·permissive| X
+  A -->|关闭·strict| D
+  AP -->|Submit| X
+  AP -->|Decline/Cancel/无 form 能力| D
 ```
 
 三层职责：
@@ -90,7 +93,7 @@ flowchart TD
 |---|---|---|
 | capability + selector | 这个主体能不能用这个工具、对这台主机 | 默认拒绝 |
 | 命令规则 + KB | 这条命令能不能跑 | permissive：仅显式 deny 拦截；strict：未知/解析失败/ask → 拒绝 |
-| ~~审批~~（历史，2026-10 移除） | 无人工审批；`ask` 由 `command_policy` 决定 | permissive 放行 / strict 拒绝 |
+| 审批（A1，`approval.enabled`） | ask 是否经人确认 | 开启：弹窗 Submit 才执行，无 form 能力 fail-closed；关闭：退回 permissive/strict |
 
 ---
 
@@ -316,11 +319,13 @@ deploy:bridge, config:reload, policy:write, usage:read
      allow 且 read_only → 继续
      deny → 原 deny
      其余 → COMMAND_DENIED
-6. command policy
-     permissive（默认）→ Ask 视为 Allow
-     strict → Ask 视为 Deny
-     （审批通道已于 2026-10 移除，见 authorization-design.md §6.3）
-7. execute + audit
+6. require_approval 升级
+     角色 grant 带 require_approval → 把 Allow 收紧为 Ask（不放宽 Deny）
+7. command policy / 审批
+     approval.enabled=true → Ask 走 form 弹窗（MRTR）：Submit 执行 / Decline 拒绝 /
+       客户端无 form 能力 fail-closed 拒绝
+     approval.enabled=false（默认）→ permissive 把 Ask 视为 Allow；strict 视为 Deny
+8. execute + audit
 ```
 
 ### 7.2 错误码
@@ -330,8 +335,9 @@ deploy:bridge, config:reload, policy:write, usage:read
 | 无 capability / selector 不匹配 | `FORBIDDEN` |
 | 规则 deny | `COMMAND_DENIED` |
 | 只读模式下的非只读命令 | `COMMAND_DENIED` |
-| 规则 ask / require_approval（strict） | `COMMAND_DENIED` |
-| ~~审批凭证无效~~ | **历史（2026-10 移除）** |
+| 规则 ask / require_approval（审批关闭·strict） | `COMMAND_DENIED` |
+| ask 且客户端无 form 能力（审批开启） | `COMMAND_DENIED`（recovery_hint 指引换交互式客户端） |
+| 审批 Decline/Cancel / requestState 无效/重放/指纹错配 | `COMMAND_DENIED` |
 | 未知工具 | `INVALID_PARAMS`（rmcp unknown tool） |
 
 消息必须包含 `not in your group` 或 `requires superadmin` 以保持分类器兼容
@@ -389,34 +395,48 @@ KB 是**分类器**，不是安全边界：
 
 ## 9. 审批
 
-### 9.1 elicitation（历史：2026-10 已移除）
+### 9.1 form 弹窗审批（A1，2026-12-28 现行）
 
-> 审批运行时已删除，本节仅作历史记录。当前语义见 `authorization-design.md` §6.3。
+`approval.enabled=true`（默认 false）时，`ask` 裁决（命令规则/KB 分类或角色
+`require_approval`）不再直接放行/拒绝，而是走 **MCP form elicitation + MRTR**
+（2026-07-28 协议，仅 HTTP 传输）：
 
 ```text
 ask 命中
-  → 客户端在 initialize 声明 elicitation
-       → ElicitRequest（主机/工具/命令/规则/原因）
-       → Accept: 同一次调用继续（不创建 pending）
-       → Decline/Cancel: COMMAND_DENIED
-       → 120s 超时: 回退 APPROVAL_REQUIRED
-  → 客户端未声明 / stdio 自定义协议: APPROVAL_REQUIRED
+  → 返回 InputRequiredResult（form 空 schema + 风险 message + requestState）
+       message 含：命令原文 / 主机范围 / 触发规则 / 发起人
+  → Agent UI 弹框，用户三选一：
+       Submit  → 客户端带 inputResponses + requestState 重试 → 验签过门 → 执行
+       Decline / Cancel → COMMAND_DENIED
+  → 客户端未声明 form 能力 → fail-closed 拒绝 + 指引（换交互式客户端或找管理员）
 ```
 
-- rmcp `elicitation` feature 已启用；`ProgressReporter` 持有 per-request `Peer`；
-- 审批失败 fail-closed；
-- 审计 `ApprovalDecided` detail 记录 elicitation accepted/declined；
-- stdio 自定义 JSON-RPC 没有 rmcp peer，自动回退。
+安全设计（`approval.rs`）：
 
-### 9.2 CLI 兜底（已于 2026-10 移除）
+- **requestState**：rmcp `RequestStateCodec`（HMAC-SHA256，`request-state` feature），
+  绑定 principal + tool + 调用指纹，TTL 可配（`approval.ttl_secs`，默认 300s）。
+  进程级随机签名密钥，重启即全部失效——无跨重启重放。
+- **一次性消费**：内存 nonce 集合（TTL×2 清理）。**指纹比对在消费之前**：错配命令
+  的重试不烧掉合法批准（防 griefing 与误操作）。
+- **fail-closed**：无 form 能力绝不静默放行；permissive 的 ask→allow 折叠仅在
+  审批关闭时生效，开启后 ask 必达审批门。
+- **审计**：审批决定（accept/decline/cancel/replay/invalid/unsupported）写入既有
+  哈希链的 `detail`，不加列、不破坏历史链。
 
-> 审批运行时已删除，本节仅作历史记录。当前语义见 `authorization-design.md` §6.3：`permissive` 放行 `ask`，`strict` 直接拒绝。
+边界：
 
-- ~~`APPROVAL_REQUIRED` + `approval_id`~~
-- ~~人类在 server 本机执行 `clum-mcp approval approve <id>`~~
-- ~~一次性、绑定 agent + tool + host + 指纹~~
-- ~~审批表只存指纹，不存命令原文~~
-- `require_approval` 仍把 `allow` 升格为 `ask`（permissive 放行、strict 拒绝），不能放宽 `deny`。
+- **仅 HTTP**：stdio 无 MRTR，`approval.enabled=true` 时打 warn 并保持拒绝。
+- **客户端能力差异**：弹窗能否渲染取决于客户端是否声明 form elicitation。
+  不支持的客户端（含部分 Agent 的 MCP 客户端）对 ask 一律 fail-closed 拒绝，
+  需换交互式客户端或由管理员调整规则/grant。
+- `require_approval` 只把 `allow` 收紧为 `ask`，不能放宽 `deny`。
+
+### 9.2 历史：旧 elicitation 与 CLI 兜底（2026-10 移除）
+
+> 2026-10 曾移除审批运行时（`approvals` 模块、`clum-mcp approval` CLI、
+> `approval_id`、server-initiated ElicitRequest）。A1 以 form + MRTR 重建，
+> 机制与旧版不同：旧版是 server 主动发 ElicitRequest 并持有 pending 表，
+> 新版是返回 InputRequiredResult 由客户端驱动重试，无持久 pending。
 
 ### 9.3 策略写
 
@@ -461,7 +481,7 @@ clum-mcp policy explain --key agent-dev --tool exec --host tf001
 | 工具调用 | principal、tool、host、结果、duration |
 | 授权拒绝 | capability、selector、host |
 | 命令裁决 | rule/source、segments、hazards（脱敏摘要） |
-| 审批（历史） | requested/decided、approval_id、source、approver（2026-10 后不再产生） |
+| 审批（A1） | 决定（accept/decline/cancel/replay/invalid/unsupported）写入命令事件 `detail`，入哈希链 |
 | 策略变更 | 变更命令、操作者（CLI）、时间 |
 | relay | purpose、host、agent |
 
@@ -544,7 +564,8 @@ policy_meta(key, value)   -- revision
 - legacy 等价性、默认拒绝、unbind 不恢复；
 - selector（group/labels/glob/None host/空 selector）；
 - 热加载失败保留旧快照；
-- `require_approval` 升级（permissive 放行 / strict 拒绝）；审批/`approval_id` 相关断言已于 2026-10 移除；
+- `require_approval` 升级（审批关闭时 permissive 放行 / strict 拒绝）；
+- A1 审批：重放拒绝、错配不烧批准、无 form 能力 fail-closed、Decline/Cancel 拒绝、审计链 verify（732 测试含 18 个审批用例）；
 - CLI relay purpose 映射；
 - 策略 CLI 端到端（迁移/授权/拒绝/审计）；
 - `command_policy` permissive/strict 转换与破坏性规则拦截；
@@ -556,9 +577,10 @@ policy_meta(key, value)   -- revision
 
 | 测试 | 归属 |
 |---|---|
-| elicitation 交互式 Accept/Decline（需要真实客户端） | 集成 |
+| ~~elicitation 交互式 Accept/Decline~~ | A1 已以 form + MRTR 实现并 E2E 实测（omp 交互 TUI） |
 | 多角色并集/未来 deny grant | 开放 |
 | 审计写失败行为 | 不阻断 + 显式告警（2026-12-27） |
+| URL 模式审批 + 旧审批系统对接 | 提案（A4） |
 
 ---
 
@@ -567,9 +589,11 @@ policy_meta(key, value)   -- revision
 | 阶段 | 内容 | 验收 | 状态 |
 |---|---|---|---|
 | **P0** | 四表、legacy、68 映射、role/policy CLI、快照热加载、relay purpose | 旧 key 零变化；映射守卫通过 | ✅ 2026-10-19 |
-| **P1** | elicitation；HTTP `/recordings` capability；无 host 工具按 role selector 过滤 | 客户端 Approve 后同一次调用执行；`/recordings` 与 MCP 判定一致 | ✅ 2026-10-20 |
+| **P1** | elicitation（旧版，2026-10 移除）；HTTP `/recordings` capability；无 host 工具按 role selector 过滤 | `/recordings` 与 MCP 判定一致 | ✅ 2026-10-20 |
 | **P2** | `command:read` 只读执行（白名单、默认拒绝、sudo 非只读） | 只读矩阵通过；Full 行为不变 | ✅ 2026-10-20 |
+| **A1** | form 弹窗审批（MRTR）：ask → Agent 弹框，Submit 才执行；默认关闭 | 三动作 E2E 通过；无 form 能力 fail-closed；审计链 verify | ✅ 2026-12-28 |
 | **P3** | 强隔离落地建议、deny grant/策略版本、审计 fail-closed | 视部署需求 | 提案 |
+| **A4** | URL 模式审批 + 旧审批系统对接 | 带外审批可达 | 提案 |
 
 P2 子计划：`clum-docs/superpowers/plans/2026-10-20-command-read-capability.md`。
 
@@ -591,7 +615,7 @@ P2 子计划：`clum-docs/superpowers/plans/2026-10-20-command-read-capability.m
 
 ## 17. 已确认决策（沿用）
 
-1. elicitation 是 agent 侧唯一审批通道；server CLI 仅兜底。
-2. 不需要 server TTY 二次确认；策略写由 server 本机 shell 访问权约束。
+1. form elicitation（A1）是 agent 侧唯一审批通道；无 server CLI 兜底审批，策略写由 server 本机 shell 访问权约束。
+2. 不需要 server TTY 二次确认；审批决定权在客户端用户（Submit/Decline），Agent 不得替用户决定或伪造重试凭证。
 3. 策略与审计同库（`audit.db`）。
 4. CLI relay 按 purpose 纳入 capability；relay 内不逐命令裁决。
