@@ -47,6 +47,19 @@ pub struct ApprovalRequest {
 /// The single input-request key used in `inputRequests`/`inputResponses`.
 pub(crate) const APPROVAL_KEY: &str = "clum-approval";
 
+/// Inputs for building a popup marker. `initiator` is the human-facing label
+/// ("display (sub)"); `principal` is the raw authorization key sealed into the
+/// state. They differ only when a display label is known.
+pub struct ApprovalPrompt<'a> {
+    pub fingerprint: &'a str,
+    pub principal: &'a str,
+    pub initiator: &'a str,
+    pub tool: &'a str,
+    pub command: &'a str,
+    pub host_scope: &'a str,
+    pub reason: &'a str,
+}
+
 /// Sealed payload. Bound to the principal and the exact call fingerprint;
 /// the fingerprint comparison happens in the `ask` arm against the retried
 /// call's own evaluation, so approving call A can never execute call B.
@@ -135,27 +148,25 @@ impl ApprovalGate {
     /// Build the marker payload for an `ask` verdict. `command` is the raw
     /// command text (the agent's own input, shown back to the human who must
     /// judge it); `display` is the redacted summary for payload-less tools.
-    pub fn request(
-        &self,
-        fingerprint: &str,
-        principal: &str,
-        tool: &str,
-        command: &str,
-        host_scope: &str,
-        reason: &str,
-    ) -> Value {
+    /// Build the popup marker. The human-facing prompt shows `initiator`
+    /// (e.g. "admin@localhost (sub)") while the sealed state binds the raw
+    /// `principal` — authorization never keys on the display label. Pass
+    /// `initiator == principal` when no display label is known.
+    pub fn request_with_initiator(&self, p: ApprovalPrompt<'_>) -> Value {
         let state = ApprovalState {
-            fp: fingerprint.to_string(),
-            sub: principal.to_string(),
-            tool: tool.to_string(),
+            fp: p.fingerprint.to_string(),
+            sub: p.principal.to_string(),
+            tool: p.tool.to_string(),
             nonce: uuid::Uuid::new_v4().to_string(),
         };
         let sealed = self
             .codec
             .seal_json_with(&state, &rmcp::model::SealOptions::new().ttl(self.ttl))
             .expect("serializable approval state");
+        let (command, host_scope, reason, initiator) =
+            (p.command, p.host_scope, p.reason, p.initiator);
         let message = format!(
-            "⚠️ 风险操作需确认\n\n命令：{command}\n主机范围：{host_scope}\n触发规则：{reason}\n发起人：{principal}\n\n确认执行？"
+            "⚠️ 风险操作需确认\n\n命令：{command}\n主机范围：{host_scope}\n触发规则：{reason}\n发起人：{initiator}\n\n确认执行？"
         );
         json!({
             APPROVAL_MARKER: {
@@ -241,14 +252,15 @@ mod tests {
     }
 
     fn sealed(g: &ApprovalGate) -> String {
-        let marker = g.request(
-            "sha256:abc",
-            "alice",
-            "exec",
-            "rm -rf /data",
-            "prod",
-            "rule:destructive",
-        );
+        let marker = g.request_with_initiator(ApprovalPrompt {
+            fingerprint: "sha256:abc",
+            principal: "alice",
+            initiator: "alice",
+            tool: "exec",
+            command: "rm -rf /data",
+            host_scope: "prod",
+            reason: "rule:destructive",
+        });
         marker[APPROVAL_MARKER]["request_state"]
             .as_str()
             .unwrap()
@@ -380,14 +392,15 @@ mod tests {
     #[test]
     fn message_carries_the_risk_context() {
         let g = gate();
-        let marker = g.request(
-            "sha256:abc",
-            "alice",
-            "exec",
-            "systemctl restart nginx",
-            "prod",
-            "rule:prod-write",
-        );
+        let marker = g.request_with_initiator(ApprovalPrompt {
+            fingerprint: "sha256:abc",
+            principal: "alice",
+            initiator: "alice",
+            tool: "exec",
+            command: "systemctl restart nginx",
+            host_scope: "prod",
+            reason: "rule:prod-write",
+        });
         let msg = marker[APPROVAL_MARKER]["message"].as_str().unwrap();
         for needle in [
             "systemctl restart nginx",
@@ -447,6 +460,46 @@ mod tests {
             .unwrap();
         g.remember_approval("alice", "sha256:abc");
         assert!(g.cached_approval("alice", "sha256:abc"));
+    }
+
+    #[test]
+    fn initiator_label_shows_in_message_but_state_binds_raw_principal() {
+        let g = gate();
+        let marker = g.request_with_initiator(ApprovalPrompt {
+            fingerprint: "sha256:abc",
+            principal: "ZcmBPj1FZmOYWAB1DmB2Lf5l",
+            initiator: "admin@localhost (ZcmBPj1FZmOYWAB1DmB2Lf5l)",
+            tool: "exec",
+            command: "systemctl restart nginx",
+            host_scope: "prod",
+            reason: "kb:systemctl",
+        });
+        let msg = marker[APPROVAL_MARKER]["message"].as_str().unwrap();
+        assert!(
+            msg.contains("admin@localhost (ZcmBPj1FZmOYWAB1DmB2Lf5l)"),
+            "{msg}"
+        );
+        // 验签仍按原始 principal：用显示名重试必须被拒
+        let s = marker[APPROVAL_MARKER]["request_state"].as_str().unwrap();
+        assert!(matches!(
+            g.verify_retry(
+                s,
+                &responses("accept"),
+                "admin@localhost (ZcmBPj1FZmOYWAB1DmB2Lf5l)",
+                "exec",
+                "sha256:abc"
+            ),
+            Err(ApprovalRefusal::InvalidState(_))
+        ));
+        // 原始 principal 重试通过
+        g.verify_retry(
+            s,
+            &responses("accept"),
+            "ZcmBPj1FZmOYWAB1DmB2Lf5l",
+            "exec",
+            "sha256:abc",
+        )
+        .unwrap();
     }
 
     #[test]

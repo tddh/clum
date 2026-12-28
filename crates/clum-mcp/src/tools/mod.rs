@@ -725,6 +725,13 @@ pub async fn execute_tool(
                                     .unwrap_or_else(|e| e.into_inner())
                                     .clone()
                             });
+                        // 弹窗里的发起人要可读：OAuth sub 是随机串，看不出是谁。
+                        // 有显示名时展示「显示名 (sub)」，无则原样。授权/指纹仍用
+                        // 原始 principal，显示名只影响给人看的文本。
+                        let initiator = match ctx.policy.display_label(&principal) {
+                            Some(label) => format!("{label} ({principal})"),
+                            None => principal.clone(),
+                        };
                         if let Some((state, responses)) = &req.input {
                             match gate.verify_retry(
                                 state,
@@ -856,13 +863,16 @@ pub async fn execute_tool(
                             // First call: hand the transport a popup request. The
                             // marker never reaches a client as JSON — the HTTP
                             // handler converts it to InputRequiredResult.
-                            return Ok(gate.request(
-                                &eval.fingerprint,
-                                &principal,
-                                tool_name,
-                                &agent_visible_command(&eval),
-                                &approval_host,
-                                &format!("{source}: {reason}"),
+                            return Ok(gate.request_with_initiator(
+                                crate::approval::ApprovalPrompt {
+                                    fingerprint: &eval.fingerprint,
+                                    principal: &principal,
+                                    initiator: &initiator,
+                                    tool: tool_name,
+                                    command: &agent_visible_command(&eval),
+                                    host_scope: &approval_host,
+                                    reason: &format!("{source}: {reason}"),
+                                },
                             ));
                         }
                         // No form capability: fail closed with actionable guidance

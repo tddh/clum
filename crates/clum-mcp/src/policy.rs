@@ -847,6 +847,21 @@ impl PolicyStore {
     /// Includes API keys that were never materialised in `principals`: they are
     /// still usable through the legacy fallback, so hiding them would make the
     /// listing lie about who has access. Their roles are marked as fallback.
+    /// Human-readable label for one principal (OAuth email / operator-set
+    /// label). `None` when unknown or unset — callers fall back to the raw
+    /// name. Cheap single-row lookup for display paths (approval prompt).
+    pub fn display_label(&self, principal_name: &str) -> Option<String> {
+        let conn = self.db.lock();
+        conn.query_row(
+            "SELECT display_name FROM principals WHERE name = ?1",
+            params![principal_name],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+        .filter(|label| !label.is_empty() && label != principal_name)
+    }
+
     pub fn list_principals(&self) -> Result<Vec<PrincipalInfo>> {
         let snapshot = self.snapshot();
         let conn = self.db.lock();

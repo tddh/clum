@@ -9,6 +9,7 @@
 ## [0.20.0] - 2026-12-28
 
 ### Added
+- **审批弹窗发起人显示可读名**：此前弹窗「发起人」显示原始 principal——OAuth 主体是随机 `sub`（如 `ZcmBPj1F…`），人看不出是谁。现新增 `PolicyStore::display_label`（单行轻量查询），有显示名时弹窗展示「显示名 (sub)」（如 `admin@localhost (ZcmBPj1F…)`），无则原样。**授权/指纹/验签仍用原始 principal**——显示名只影响给人看的文本，用显示名重试会被拒（有测试守住）。`ApprovalGate::request` 重构为 `request_with_initiator(ApprovalPrompt)`，state 绑定与展示文本分离。
 - **重复审批缓存（`approval.cache_ttl_secs`）**：用户 accept 一条命令后，有效期内**同一主体、同一精确命令指纹**的调用免弹窗直接放行，解决「同命令反复确认」。默认 0（禁用，保持一次性审批）；上限 86400s；内存缓存重启清空。粒度是精确指纹（tool+命令原文+env/cwd/shell/kill），**不是命令模式**——批准 `systemctl restart nginx` 只免这条，`restart mysql`/换主体仍弹窗，避免「批准一个等于批准一类」的误授权。缓存键含 principal（跨主体不共享）；只缓存 accept，decline/deny 不进缓存；缓存命中写审计 `approval=cached` 入哈希链保持可追溯。是叠加层，不改一次性 nonce 语义。新增 8 个测试（禁用即一次性/命中/不同指纹未命中/跨主体/过期/accept 入缓存/decline 不入缓存/工具层缓存命中免弹窗）。
 - **AST 危险结构检测（A5）**：引入 `tree-sitter-bash 0.25` + `tree-sitter 0.25`，重定向/heredoc 的 hazard 判定从手写词法扫描升级为 AST 语义判定（`normalize.rs::ast_redirect_markers`）。**fd 复制/关闭**（`2>&1`/`>&2`/`<&0`/`2>&-`）与 **here-string**（`<<<`）不再误标 Redirection——只读查询带 `2>&1` 不再被强制升 ask；**文件重定向**（`> file`/`>> file`/`&> file`/`< file`）仍标，引号内的 `>` 是 string 内容天然免疫；未闭合 heredoc 解析为 ERROR 仍 fail-closed 标 Heredoc。切段/包装器剥离/控制字符/引号保护逻辑不变，仅 hazard 判定精度升级。新增 3 个 AST 专项测试（重定向分类、引号/路径绕过归一、未闭合 heredoc），66 个 KB 测试全过。参考社区 telos_agent/OpenHands 的 AST 方案。
 - **deny 的 recovery_hint 升级为给模型的可操作指导**：`deny_payload` 的 hint 在原拒绝原因后附固定指导段——被拒后不要原样重试/换写法绕过，按原因调整（换只读等价命令、去掉复合命令被禁部分、高风险交管理员/人工确认）。目的是让模型自纠正，减少「卡住→用户介入」。不引入新 interceptor 层。
