@@ -12,6 +12,8 @@ toml = "1"
 regex.workspace = true
 anyhow.workspace = true
 shell-words = "1.1"
+tree-sitter = "0.25"
+tree-sitter-bash = "0.25"
 
 [dev-dependencies]
 tempfile = "3"

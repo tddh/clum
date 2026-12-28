@@ -52,6 +52,96 @@ struct Marker {
     kind: MarkerKind,
 }
 
+/// 用 tree-sitter-bash AST 精确判定重定向类危险结构，返回标记。
+///
+/// 相比手写词法扫描，AST 能按语法节点区分：
+/// - **fd 复制 / 关闭**（`2>&1` / `>&2` / `<&0` / `2>&-`）：`file_redirect` 的目标
+///   是 `number` 或 `-`，不命名文件路径，**不写盘**，不是危险结构。
+/// - **文件重定向**（`> file` / `>> file` / `&> file` / `< file`）：目标是 word/string，
+///   标 `Redirection`。`> /dev/null` 等安全目标也标（保守，由规则层按需放行）。
+/// - **heredoc**（`<<EOF`）：`heredoc_redirect`，标 `Heredoc`。
+/// - **here-string**（`<<< str`）：`herestring_redirect`，单行字符串输入，不标。
+///
+/// 解析失败/ERROR 节点不在此处兜底——`normalize` 主体对引号未闭合等仍 fail-closed。
+/// 双引号内的 `>` 是 `string` 节点内容，AST 不会当成重定向，天然免疫误伤。
+fn ast_redirect_markers(input: &str) -> Vec<Marker> {
+    let mut parser = tree_sitter::Parser::new();
+    if parser
+        .set_language(&tree_sitter_bash::LANGUAGE.into())
+        .is_err()
+    {
+        return Vec::new();
+    }
+    let Some(tree) = parser.parse(input, None) else {
+        return Vec::new();
+    };
+    let mut markers = Vec::new();
+    let mut cursor = tree.walk();
+    loop {
+        let node = cursor.node();
+        match node.kind() {
+            "file_redirect" => {
+                // 目标是 number（fd 编号）或 `-`（关闭 fd）→ fd 复制/关闭，安全。
+                // 否则（word/string/concatenation 等命名文件）→ 文件重定向。
+                let mut child_cursor = node.walk();
+                let mut names_file = false;
+                let mut has_dup_op = false;
+                let mut target_is_dash = false;
+                for child in node.children(&mut child_cursor) {
+                    match child.kind() {
+                        "number" => {} // fd 编号目标
+                        ">&" | "<&" => has_dup_op = true,
+                        "word" => {
+                            // `2>&-`：dup 操作符 + 目标 `-` → 关闭 fd，安全。
+                            if &input[child.byte_range()] == "-" {
+                                target_is_dash = true;
+                            } else {
+                                names_file = true;
+                            }
+                        }
+                        "string"
+                        | "raw_string"
+                        | "concatenation"
+                        | "expansion"
+                        | "simple_expansion"
+                        | "command_substitution" => {
+                            names_file = true;
+                        }
+                        _ => {}
+                    }
+                }
+                let is_fd_only = has_dup_op && (target_is_dash || !names_file);
+                if !is_fd_only && names_file {
+                    markers.push(Marker {
+                        pos: node.start_byte(),
+                        len: node.end_byte() - node.start_byte(),
+                        kind: MarkerKind::Hazard(Hazard::Redirection),
+                    });
+                }
+            }
+            // heredoc：无论完整（heredoc_redirect）还是未闭合（ERROR 内），
+            // 其 `<<` token 都存在。只标 `<<` 即可覆盖两种情况，fail-closed。
+            "<<" => {
+                markers.push(Marker {
+                    pos: node.start_byte(),
+                    len: node.end_byte() - node.start_byte(),
+                    kind: MarkerKind::Hazard(Hazard::Heredoc),
+                });
+            }
+            _ => {}
+        }
+        // 深度优先遍历
+        if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return markers;
+            }
+        }
+    }
+}
+
 /// 扫描原始输入，返回未加引号区域的分隔符与危险结构标记。
 fn scan_markers(input: &str) -> Vec<Marker> {
     let bytes = input.as_bytes();
@@ -156,33 +246,34 @@ fn scan_markers(input: &str) -> Vec<Marker> {
                 i += 2;
                 continue;
             }
+            // heredoc / 重定向的 hazard 改由 AST 精确判定（ast_redirect_markers）：
+            // 词法扫描无法区分 fd 复制（2>&1）与文件重定向（> file），会误伤。
+            // 这里只负责**跳过这些结构**避免其内部字符（尤其 `&`）被当分隔符，
+            // 不在此标 hazard。
             if rest.starts_with("<<") {
-                markers.push(Marker {
-                    pos: i,
-                    len: 2,
-                    kind: MarkerKind::Hazard(Hazard::Heredoc),
-                });
+                i += 2;
+                continue;
+            }
+            // `&>` / `&>>`（stdout+stderr 重定向）：整体跳过，避免 `&` 被当分隔符。
+            if rest.starts_with("&>>") {
+                i += 3;
+                continue;
+            }
+            if rest.starts_with("&>") {
                 i += 2;
                 continue;
             }
             if c == b'>' || c == b'<' {
                 let len = if rest.starts_with(">>") { 2 } else { 1 };
+                let mut advance = len;
+                // fd 复制/关闭尾部 `&1` / `&-`：整体跳过，避免 `&` 被当分隔符。
                 let tail = &rest[len..];
-                // fd 复制（`2>&1` / `>&2` / `<&0`）只是把一个描述符指向另一个，
-                // **不写盘、不读额外文件**，不是危险结构。若把它当 Redirection，
-                // `cmd 2>&1` 这类日常写法会被强制升 ask，制造审批噪声。
-                // 仅当 `&` 后是数字（fd 复制）时跳过 hazard；`> file` / `>&-`
-                // （关闭 fd）/ `> /dev/x` 等仍按 Redirection 处理。
-                if tail.starts_with('&') && tail[1..].starts_with(|ch: char| ch.is_ascii_digit()) {
-                    i += len + 2;
-                    continue;
+                if tail.starts_with('&')
+                    && tail[1..].starts_with(|ch: char| ch.is_ascii_digit() || ch == '-')
+                {
+                    advance = len + 2;
                 }
-                markers.push(Marker {
-                    pos: i,
-                    len,
-                    kind: MarkerKind::Hazard(Hazard::Redirection),
-                });
-                i += len;
+                i += advance;
                 continue;
             }
         }
@@ -305,7 +396,9 @@ fn program_basename(program: &str) -> String {
 
 /// 归一化入口。引号未闭合返回 `Err`——调用方必须 fail-closed。
 pub fn normalize(input: &str) -> Result<NormalizeOutcome> {
-    let markers = scan_markers(input);
+    let mut markers = scan_markers(input);
+    // 重定向/heredoc 由 AST 精确判定（区分 fd 复制与文件重定向），并入标记集。
+    markers.extend(ast_redirect_markers(input));
 
     // 按分隔符切出各段的字节区间
     let mut ranges: Vec<(usize, usize)> = Vec::new();
@@ -443,16 +536,17 @@ mod tests {
             "cmd >&2",
             "cmd <&0",
             "cmd 2>&1 | head",
+            "cmd 2>&-", // 关闭 fd 也不写盘，安全（与 telos_agent is_fd_redirect 一致）
         ] {
             let out = normalize(cmd).unwrap();
             assert!(
                 !out.commands
                     .iter()
                     .any(|c| c.hazards.contains(&Hazard::Redirection)),
-                "`{cmd}` 的 fd 复制不应是 Redirection hazard"
+                "`{cmd}` 的 fd 复制/关闭不应是 Redirection hazard"
             );
         }
-        for cmd in ["echo hi > /etc/passwd", "echo hi >> log", "cmd 2>&-"] {
+        for cmd in ["echo hi > /etc/passwd", "echo hi >> log", "cmd &> file.log"] {
             let out = normalize(cmd).unwrap();
             assert!(
                 out.commands
@@ -468,6 +562,63 @@ mod tests {
         let out = normalize("cmd 2>&1").unwrap();
         assert_eq!(out.commands.len(), 1);
         assert_eq!(out.commands[0].program, "cmd");
+    }
+
+    /// AST 精确判定重定向：文件重定向标 hazard，fd 复制/关闭/here-string 不标，
+    /// 引号内的 `>` 是字面字符不标。覆盖手写词法扫描的误伤与漏判。
+    #[test]
+    fn ast_redirect_classification() {
+        let has_redirect = |cmd: &str| {
+            normalize(cmd)
+                .unwrap()
+                .commands
+                .iter()
+                .any(|c| c.hazards.contains(&Hazard::Redirection))
+        };
+        // 文件重定向（写盘/读文件）→ hazard
+        for cmd in [
+            "echo hi > /etc/passwd",
+            "echo hi >> log",
+            "cmd &> file.log",
+            "cmd &>> file.log",
+            "cmd < input.txt",
+            "cmd > /dev/null", // 安全目标也标（保守，由规则层按需放行）
+        ] {
+            assert!(has_redirect(cmd), "`{cmd}` 应是 Redirection hazard");
+        }
+        // fd 复制 / 关闭 / here-string → 不标
+        for cmd in [
+            "cmd 2>&1",
+            "cmd >&2",
+            "cmd <&0",
+            "cmd 2>&-",
+            "grep x <<< str",
+            "echo \"a > b\"",
+            "printf \"x->y\"",
+        ] {
+            assert!(!has_redirect(cmd), "`{cmd}` 不应是 Redirection hazard");
+        }
+    }
+
+    /// AST 识破引号/路径绕过：拼接与全路径仍归一到真实程序名。
+    #[test]
+    fn ast_quote_and_path_obfuscation() {
+        for input in [
+            "r\"m\" -rf /",
+            "r'm' -rf /",
+            "/bin/rm -rf /",
+            "/usr/bin/rm -rf /",
+        ] {
+            let out = normalize(input).unwrap();
+            assert_eq!(out.commands[0].program, "rm", "input: {input}");
+        }
+    }
+
+    /// 未闭合 heredoc 解析为 ERROR，仍 fail-closed 标 Heredoc。
+    #[test]
+    fn ast_unclosed_heredoc_still_hazard() {
+        let out = normalize("cat <<EOF").unwrap();
+        assert!(out.commands[0].hazards.contains(&Hazard::Heredoc));
     }
 
     #[test]

@@ -228,13 +228,23 @@ fn verdict_of(decision: &clum_command_kb::Decision) -> Verdict {
     }
 }
 
-/// deny 的返回 payload（结构化的错误信封，enrich_error 会保留既有 error_code）
+/// deny 的返回 payload（结构化的错误信封，enrich_error 会保留既有 error_code）。
+///
+/// `recovery_hint` 不只复述拒绝原因，还附一段**给模型的可操作指导**：被拒后
+/// 不要原样重试或换写法绕过，而是按原因调整（换只读等价命令、拆分复合命令、
+/// 或交管理员/人工确认）。目的是让模型自纠正，减少「卡住→用户介入」。
 pub(crate) fn deny_payload(source: &str, reason: &str, command: &str) -> Value {
+    let hint = format!(
+        "{reason}\n\n[给 AI 的指导] 此命令被服务端策略拒绝，不要原样重试、不要换写法/编码/拆分绕过。\
+         请按拒绝原因调整：若只需查看信息，改用只读等价命令（如 status/list/cat 而非写操作）；\
+         若是复合命令，去掉被禁的部分；若该操作确需执行且属高风险，交管理员调整规则/grant 或由人工在交互式客户端确认。\
+         拒绝是策略边界，重试同一命令不会成功。"
+    );
     json!({
         "ok": false,
         "error": format!("command denied by rule '{source}'"),
         "error_code": "COMMAND_DENIED",
-        "recovery_hint": reason,
+        "recovery_hint": hint,
         "retryable": false,
         "rule_id": source,
         "command": command,
@@ -460,7 +470,10 @@ mod tests {
         assert_eq!(p["ok"], false);
         assert_eq!(p["error_code"], "COMMAND_DENIED");
         assert_eq!(p["rule_id"], "rule:no-rm");
-        assert_eq!(p["recovery_hint"], "destructive");
+        let hint = p["recovery_hint"].as_str().unwrap();
+        assert!(hint.starts_with("destructive"), "hint 须以原拒绝原因开头");
+        assert!(hint.contains("给 AI 的指导"), "hint 须附给模型的可操作指导");
+        assert!(hint.contains("不要原样重试"), "hint 须明确禁止重试/绕过");
         assert!(p["error"].as_str().unwrap().contains("denied by rule"));
     }
 

@@ -3,6 +3,12 @@
 ## [Unreleased]
 
 ### Added
+- **AST 危险结构检测（A5）**：引入 `tree-sitter-bash 0.25` + `tree-sitter 0.25`，重定向/heredoc 的 hazard 判定从手写词法扫描升级为 AST 语义判定（`normalize.rs::ast_redirect_markers`）。**fd 复制/关闭**（`2>&1`/`>&2`/`<&0`/`2>&-`）与 **here-string**（`<<<`）不再误标 Redirection——只读查询带 `2>&1` 不再被强制升 ask；**文件重定向**（`> file`/`>> file`/`&> file`/`< file`）仍标，引号内的 `>` 是 string 内容天然免疫；未闭合 heredoc 解析为 ERROR 仍 fail-closed 标 Heredoc。切段/包装器剥离/控制字符/引号保护逻辑不变，仅 hazard 判定精度升级。新增 3 个 AST 专项测试（重定向分类、引号/路径绕过归一、未闭合 heredoc），66 个 KB 测试全过。参考社区 telos_agent/OpenHands 的 AST 方案。
+- **deny 的 recovery_hint 升级为给模型的可操作指导**：`deny_payload` 的 hint 在原拒绝原因后附固定指导段——被拒后不要原样重试/换写法绕过，按原因调整（换只读等价命令、去掉复合命令被禁部分、高风险交管理员/人工确认）。目的是让模型自纠正，减少「卡住→用户介入」。不引入新 interceptor 层。
+
+### Changed
+- **审批载体由客户端选择，服务端不实现 url（A4 撤销）**：MCP 协议另有 url（带外）elicitation，但 clum 只发 form，不做 url 载体、不暴露载体开关——审批用哪个工具/客户端由用户决定。配置样例与 authorization-model 文档注明此边界，路线图 A4 标「不做」。
+
 - **form 弹窗审批（A1）**：`approval:` 配置段（`enabled` 默认 **false**、`ttl_secs` 默认 300）。开启后 `ask` 裁决（命令规则或 `require_approval` grant）不再放行/拒绝，而是经 MCP form elicitation + MRTR 在 Agent 端弹框：展示命令原文、主机范围、触发规则、发起人，用户 **Submit 才执行**，Decline/Cancel 拒绝。新增 `crates/clum-mcp/src/approval.rs`：requestState 用 rmcp `RequestStateCodec`（HMAC-SHA256，`request-state` feature）签名，绑定 principal + tool + `call_fingerprint`，TTL 内有效；**一次性消费**（内存 nonce，进程重启换签名密钥即全部失效，无跨重启重放窗口）。**指纹比对在消费之前**——错配命令的重试不会烧掉合法批准（防 griefing）。客户端未声明 form 能力时 **fail-closed 拒绝**并给指引，绝不静默放行；permissive 的 ask→allow 折叠仅在审批关闭时生效。仅 HTTP 路径（MRTR）；stdio 开启时打 warn 并保持历史拒绝。审批决定入审计哈希链（`approval=accept/decline/cancel/replay/invalid/unsupported`，不加列）。E2E 实测（omp 交互 TUI + 真实 clum 实例）：弹框渲染真实风险、Submit 过门到达执行层、Decline 拒绝、重放拒绝、错配不烧批准，链 verify OK。
 - 新增 18 个测试（714 → 732 全通过）：approval 模块 10 个（accept 返回绑定指纹、decline/cancel 不消费、一次性、指纹错配不烧批准、跨 principal/tool 拒绝、篡改拒绝、过期拒绝、重启失效、缺 action 拒绝、message 含风险上下文）；工具层 8 个（form 客户端返回弹窗标记、无能力 fail-closed、decline 拒绝、accept 过门、重放拒绝、批 A 不能执行 B、审批入链且 verify OK、关闭时 permissive 折叠不变）。
 - **API key 也能有可读名，两类主体标识统一**：`principals.display_name` 此前只有 OAuth 主体会写，API key 恒为 NULL——而 key 名常是角色（`ci`、`omp-agent`）而非人，运维看不出是谁在用。新增 `clum-mcp principal set-display --key <name> --display "<label>"`（也支持 `--subject`），`agent add` 增加 `--display` 便捷转发。统一模型：`name` 是授权主键（OAuth 为 `sub`，API key 为 key 名），`display_name` 是可变的人可读标签，**其余字段一律不参与授权**。新增 `set_display_name` 而非复用 `note_display_name`：后者每请求以 IdP 为准覆盖，管理员标签若走那条路会被下次请求冲掉；两条路径互不覆盖，各有测试守住。

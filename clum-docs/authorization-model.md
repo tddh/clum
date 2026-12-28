@@ -429,6 +429,9 @@ ask 命中
 - **客户端能力差异**：弹窗能否渲染取决于客户端是否声明 form elicitation。
   不支持的客户端（含部分 Agent 的 MCP 客户端）对 ask 一律 fail-closed 拒绝，
   需换交互式客户端或由管理员调整规则/grant。
+- **载体由客户端选择，服务端不实现 url**：MCP 协议另有 url（带外）elicitation，
+  但 clum 只发 form，不做 url 载体——审批用哪个工具/客户端由用户决定，服务端
+  不提供载体开关（form 是唯一实现的载体）。
 - `require_approval` 只把 `allow` 收紧为 `ask`，不能放宽 `deny`。
 
 ### 9.2 历史：旧 elicitation 与 CLI 兜底（2026-10 移除）
@@ -580,7 +583,7 @@ policy_meta(key, value)   -- revision
 | ~~elicitation 交互式 Accept/Decline~~ | A1 已以 form + MRTR 实现并 E2E 实测（omp 交互 TUI） |
 | 多角色并集/未来 deny grant | 开放 |
 | 审计写失败行为 | 不阻断 + 显式告警（2026-12-27） |
-| URL 模式审批 + 旧审批系统对接 | 提案（A4） |
+| ~~URL 模式审批 + 旧审批系统对接~~ | **不做（A4 撤销）**：审批载体由客户端选择，服务端只发 form；用户自选支持的工具 |
 
 ---
 
@@ -593,7 +596,8 @@ policy_meta(key, value)   -- revision
 | **P2** | `command:read` 只读执行（白名单、默认拒绝、sudo 非只读） | 只读矩阵通过；Full 行为不变 | ✅ 2026-10-20 |
 | **A1** | form 弹窗审批（MRTR）：ask → Agent 弹框，Submit 才执行；默认关闭 | 三动作 E2E 通过；无 form 能力 fail-closed；审计链 verify | ✅ 2026-12-28 |
 | **P3** | 强隔离落地建议、deny grant/策略版本、审计 fail-closed | 视部署需求 | 提案 |
-| **A4** | URL 模式审批 + 旧审批系统对接 | 带外审批可达 | 提案 |
+| ~~**A4**~~ | ~~URL 模式审批 + 旧审批系统对接~~ | — | **不做**：载体由客户端决定，服务端不实现 url，用户自选工具 |
+| **A5** | tree-sitter-bash AST 危险结构检测（替换手写词法） | fd 复制/here-string 不误伤；引号/路径绕过被识破；ERROR fail-closed | ✅ 2026-12-28 |
 
 P2 子计划：`clum-docs/superpowers/plans/2026-10-20-command-read-capability.md`。
 

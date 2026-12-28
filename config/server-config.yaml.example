@@ -145,6 +145,13 @@ token_ttl_hours: 24
 # deny. Clients without form elicitation are denied with guidance (fail-closed).
 # HTTP transport only (MRTR); stdio logs a warning and keeps denying `ask`.
 # Read once at startup; changes need a restart.
+#
+# Approval carrier is the CLIENT's choice, not the server's: the server only
+# emits a form elicitation; whether it renders as a popup depends on the
+# client declaring `elicitation.form`. The server does NOT implement a URL
+# (out-of-band) carrier — pick a client/tool that supports form elicitation,
+# or keep approval disabled and rely on allow/deny rules. No carrier switch
+# is exposed here because there is nothing to switch: form is the only one.
 # approval:
 #   enabled: true
 #   # How long the sealed approval stays valid (the user's thinking time).
