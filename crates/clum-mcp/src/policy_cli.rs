@@ -56,6 +56,13 @@ enum RoleCommand {
         #[arg(long)]
         require_approval: bool,
     },
+    /// Remove a grant by its id (as shown by `clum-mcp role list`).
+    /// Builtin grants cannot be revoked.
+    RevokeGrant {
+        /// The grant id (UUID, or `builtin:*` which is rejected).
+        #[arg(long)]
+        id: String,
+    },
     /// Bind an API key to a role.
     Bind {
         #[arg(long = "key")]
@@ -192,6 +199,16 @@ pub async fn run_role_command(args: &[String]) -> Result<()> {
                     ""
                 }
             );
+        }
+        RoleCommand::RevokeGrant { id } => {
+            let removed = policy.revoke_grant(&id)?;
+            let detail = format!("policy: role revoke-grant id={id} removed={removed}");
+            log_change(&db_path, detail).await?;
+            if removed {
+                println!("Revoked grant '{id}'.");
+            } else {
+                println!("No such grant: '{id}'.");
+            }
         }
         RoleCommand::Bind { key, role } => {
             let changed = policy.bind(&key, &role)?;

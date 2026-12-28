@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+- **grant upsert 顺序敏感导致重复 grant**：`role grant` 的 upsert 匹配键含 `actions_json`，而它按传入顺序序列化——同一组 capability 换个顺序就匹配不上旧 grant，插入重复条目。后果：prod 写类 grant 因顺序不同产生两条，旧的带 `require_approval` 无法被新 grant 覆盖（多 grant 取并集，任一为 true 即审批），表现为「改了 grant 却仍要审批」。现 upsert 按 role+resource+selector 取候选，在 Rust 侧按**规范化集合**（排序去重）比较 actions，与顺序无关命中同一条并更新；UPDATE 同时把 actions_json 收敛为规范化形式，逐步消除历史顺序差异。新增顺序无关 upsert 测试。
+- **无删 grant 的正规入口**：grant 能增能改却不能删，产生重复/废弃 grant 后只能直接写库（违背「策略写走 CLI」）。新增 `clum-mcp role revoke-grant --id <grant-id>`，按 id 删除（builtin 拒绝），写审计链 + bump revision 热加载。新增 revoke_grant 测试（删除生效/再删返回 false/builtin 拒绝）。
+
 ## [0.20.0] - 2026-12-28
 
 ### Added

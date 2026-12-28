@@ -458,6 +458,7 @@ ask 命中
 clum-mcp role list
 clum-mcp role grant operator --group dev --actions host:read,command:exec
 clum-mcp role grant ci --all --actions command:exec --require-approval
+clum-mcp role revoke-grant --id <grant-id>     # 按 id 删 grant（role list 可查 id）
 clum-mcp role bind --key agent-dev --role operator
 clum-mcp role unbind --key agent-dev --role operator
 clum-mcp policy explain --key agent-dev --tool exec --host tf001
@@ -466,7 +467,8 @@ clum-mcp policy explain --key agent-dev --tool exec --host tf001
 约束：
 
 - 全局能力必须 `--all`；
-- `builtin:*` grant 与 legacy role 不可编辑；
+- `builtin:*` grant 与 legacy role 不可编辑/删除；
+- **grant upsert 按集合匹配**：同一 role+selector 下，actions 集合相同（与传入顺序无关）即命中同一条并更新 require_approval，不会因顺序不同插入重复 grant；
 - 策略写为 human channel（agent 不得通过 exec 自行调用）；
 - `--db` 与服务端 `--audit-db` 保持一致。
 

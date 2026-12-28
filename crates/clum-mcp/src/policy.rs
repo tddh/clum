@@ -544,12 +544,13 @@ impl PolicyStore {
         }
 
         let selector_json = serde_json::to_string(selector)?;
-        let actions_json = serde_json::to_string(
-            &actions
-                .iter()
-                .map(|capability| capability.as_str())
-                .collect::<Vec<_>>(),
-        )?;
+        // 规范化：actions 去重 + 排序后序列化。upsert 匹配按「集合」而非传入顺序，
+        // 否则同一组 capability 换个顺序就会插入重复 grant（历史缺陷：prod 写类
+        // grant 因顺序不同产生两条，旧的带 require_approval 无法被覆盖）。
+        let mut normalized: Vec<&str> = actions.iter().map(|c| c.as_str()).collect();
+        normalized.sort_unstable();
+        normalized.dedup();
+        let actions_json = serde_json::to_string(&normalized)?;
 
         let conn = self.db.lock();
         let role_id = ensure_role(&conn, role_name, false)?;
@@ -566,15 +567,30 @@ impl PolicyStore {
             );
         }
 
-        let existing: Option<String> = conn
-            .query_row(
-                "SELECT id FROM grants
-                 WHERE role_id = ?1 AND resource_type = ?2
-                   AND selector_json = ?3 AND actions_json = ?4",
-                params![role_id, resource_type, selector_json, actions_json],
-                |row| row.get(0),
-            )
-            .optional()?;
+        // 按 role+resource+selector 取候选，在 Rust 侧按「规范化集合」比较 actions，
+        // 兼容库里历史未排序的 actions_json（顺序不同但集合相同 → 命中同一条）。
+        let mut stmt = conn.prepare(
+            "SELECT id, actions_json FROM grants
+             WHERE role_id = ?1 AND resource_type = ?2 AND selector_json = ?3",
+        )?;
+        let candidates = stmt
+            .query_map(params![role_id, resource_type, selector_json], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(stmt);
+        let existing: Option<String> = candidates
+            .into_iter()
+            .find(|(_, stored)| {
+                serde_json::from_str::<Vec<String>>(stored)
+                    .map(|mut v| {
+                        v.sort_unstable();
+                        v.dedup();
+                        v.iter().map(|s| s.as_str()).collect::<Vec<_>>() == normalized
+                    })
+                    .unwrap_or(false)
+            })
+            .map(|(id, _)| id);
 
         let created = match existing {
             Some(id) if id.starts_with("builtin:") => {
@@ -583,9 +599,10 @@ impl PolicyStore {
                 );
             }
             Some(id) => {
+                // 同时把 actions_json 收敛为规范化形式，逐步消除历史顺序差异。
                 conn.execute(
-                    "UPDATE grants SET require_approval = ?1 WHERE id = ?2",
-                    params![i64::from(require_approval), id],
+                    "UPDATE grants SET require_approval = ?1, actions_json = ?2 WHERE id = ?3",
+                    params![i64::from(require_approval), actions_json, id],
                 )?;
                 false
             }
@@ -611,6 +628,22 @@ impl PolicyStore {
         drop(conn);
         self.reload()?;
         Ok(created)
+    }
+
+    /// 删除一条 grant（按 id）。内置 grant（`builtin:*`）不可删。
+    /// 返回是否确实删除（id 不存在返回 false）。写审计与热加载由调用方负责。
+    pub fn revoke_grant(&self, grant_id: &str) -> Result<bool> {
+        if grant_id.starts_with("builtin:") {
+            anyhow::bail!("grant '{grant_id}' is builtin and cannot be revoked");
+        }
+        let conn = self.db.lock();
+        let removed = conn.execute("DELETE FROM grants WHERE id = ?1", params![grant_id])?;
+        if removed > 0 {
+            bump_revision(&conn)?;
+        }
+        drop(conn);
+        self.reload()?;
+        Ok(removed > 0)
     }
 
     pub fn bind(&self, principal_name: &str, role_name: &str) -> Result<bool> {
@@ -1698,6 +1731,90 @@ mod tests {
                 .check("agent-dev", Some("dev"), Capability::HostRead, Some(&dev))
                 .allowed
         );
+    }
+
+    #[test]
+    fn grant_upsert_is_order_insensitive() {
+        let store = open_store(&[("agent-x", Some("dev"))]);
+        let sel = Selector::for_group("prod");
+        // 先以顺序 A 建带 require_approval 的 grant
+        let created = store
+            .grant(
+                "operator",
+                "host",
+                &sel,
+                &[Capability::CommandExec, Capability::FileWrite],
+                true,
+            )
+            .unwrap();
+        assert!(created);
+        // 再以顺序 B（反序）grant 不带 require_approval —— 必须命中同一条并更新，
+        // 而非插入重复 grant（历史缺陷：顺序不同产生两条，旧的审批标记无法覆盖）。
+        let created = store
+            .grant(
+                "operator",
+                "host",
+                &sel,
+                &[Capability::FileWrite, Capability::CommandExec],
+                false,
+            )
+            .unwrap();
+        assert!(!created, "反序应更新而非新增");
+        let role = store
+            .list_roles()
+            .into_iter()
+            .find(|r| r.name == "operator")
+            .unwrap();
+        let prod_grants: Vec<_> = role
+            .grants
+            .iter()
+            .filter(|g| g.selector.describe() == "group=prod")
+            .collect();
+        assert_eq!(prod_grants.len(), 1, "不得产生重复 grant");
+        assert!(!prod_grants[0].require_approval, "审批标记应被覆盖为 false");
+    }
+
+    #[test]
+    fn revoke_grant_removes_custom_and_rejects_builtin() {
+        let store = open_store(&[("agent-x", Some("dev"))]);
+        store
+            .grant(
+                "operator",
+                "host",
+                &Selector::for_group("prod"),
+                &[Capability::CommandExec],
+                true,
+            )
+            .unwrap();
+        store.bind("agent-x", "operator").unwrap();
+        store
+            .unbind("agent-x", &format!("{LEGACY_GROUP_PREFIX}dev"))
+            .unwrap();
+        let prod = host("prodhost", Some("prod"));
+        assert!(
+            store
+                .check("agent-x", Some("dev"), Capability::CommandExec, Some(&prod))
+                .allowed
+        );
+        let grant_id = store
+            .list_roles()
+            .into_iter()
+            .find(|r| r.name == "operator")
+            .unwrap()
+            .grants[0]
+            .id
+            .clone();
+        // 删除后权限消失
+        assert!(store.revoke_grant(&grant_id).unwrap());
+        assert!(
+            !store
+                .check("agent-x", Some("dev"), Capability::CommandExec, Some(&prod))
+                .allowed
+        );
+        // 再删返回 false
+        assert!(!store.revoke_grant(&grant_id).unwrap());
+        // builtin grant 拒绝删除
+        assert!(store.revoke_grant("builtin:admin").is_err());
     }
 
     #[test]
