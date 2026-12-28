@@ -60,6 +60,14 @@ pub struct ToolContext {
     /// How [`Self::principal_name`] authenticated. Per-request like the name;
     /// an OAuth subject must never reach the API-key legacy fallback.
     pub principal_kind: Arc<std::sync::Mutex<crate::policy::PrincipalKind>>,
+    /// Form-elicitation approval gate. `Some` only when `approval.enabled`
+    /// AND the transport supports MRTR (HTTP); stdio keeps `None` so `ask`
+    /// verdicts keep their historical fail-closed denial there.
+    pub approval: Option<Arc<crate::approval::ApprovalGate>>,
+    /// Per-request approval input, set by the HTTP transport before calling
+    /// `execute_tool`: whether this client declared form elicitation, and the
+    /// (requestState, inputResponses) pair when this call is an approval retry.
+    pub approval_request: Arc<std::sync::Mutex<crate::approval::ApprovalRequest>>,
 }
 
 impl Clone for ToolContext {
@@ -110,6 +118,13 @@ impl Clone for ToolContext {
                     .principal_kind
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()),
+            )),
+            approval: self.approval.clone(),
+            approval_request: Arc::new(std::sync::Mutex::new(
+                self.approval_request
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
             )),
         }
     }
@@ -613,7 +628,11 @@ pub async fn execute_tool(
     // structural hazards, and require_approval escalation). `Deny` is never
     // touched. `strict` keeps the legacy three-state behaviour.
     let command_policy = *ctx.command_policy.read().unwrap_or_else(|e| e.into_inner());
-    if command_policy == crate::server_config::CommandPolicy::Permissive {
+    if command_policy == crate::server_config::CommandPolicy::Permissive && ctx.approval.is_none() {
+        // Historical permissive behaviour: no approval channel, so every Ask
+        // collapses to Allow. With the approval gate installed an Ask must
+        // reach the popup path instead — collapsing here would silently
+        // execute what the operator asked to be confirmed.
         if let Some(eval) = evaluation.as_mut() {
             if matches!(eval.verdict, rules::Verdict::Ask { .. }) {
                 eval.verdict = rules::Verdict::Allow;
@@ -628,87 +647,249 @@ pub async fn execute_tool(
             .filter(|s| !s.is_empty())
             .unwrap_or(approval_host.as_str());
         // 借用匹配（不 move verdict），以便后续仍能整体借用 &eval
-        match &eval.verdict {
-            rules::Verdict::Allow => {
-                // 放行默认不额外写审计：命令执行路径自身已写审计（如 exec → AuditAction::Exec）。
-                // 例外：**规则**命中 allow 会覆盖知识库分类，是「为什么放行」最需要复盘的一类，
-                // 低频且值得一条独立记录。知识库 allow 可由 KB 版本 + 命令语义复现，不重复写。
-                if let Some(d) = &eval.decision {
-                    if d.source.starts_with("rule:") {
+        'verdict: {
+            match &eval.verdict {
+                rules::Verdict::Allow => {
+                    // 放行默认不额外写审计：命令执行路径自身已写审计（如 exec → AuditAction::Exec）。
+                    // 例外：**规则**命中 allow 会覆盖知识库分类，是「为什么放行」最需要复盘的一类，
+                    // 低频且值得一条独立记录。知识库 allow 可由 KB 版本 + 命令语义复现，不重复写。
+                    if let Some(d) = &eval.decision {
+                        if d.source.starts_with("rule:") {
+                            audit_flagged(
+                                ctx,
+                                clum_core::types::AuditAction::CommandAllowed,
+                                host,
+                                "",
+                                None,
+                                &format!(
+                                    "allow rule={} scope={} cmd={}{}",
+                                    d.source,
+                                    approval_host,
+                                    eval.display,
+                                    decision_suffix(&eval.decision)
+                                ),
+                                false,
+                                None,
+                                true,
+                                0,
+                                None,
+                            )
+                            .await;
+                        }
+                    }
+                }
+                rules::Verdict::Deny { source, reason } => {
+                    audit_flagged(
+                        ctx,
+                        clum_core::types::AuditAction::CommandDenied,
+                        host,
+                        "",
+                        None,
+                        &format!(
+                            "deny rule={source} scope={approval_host} cmd={} why={reason}{}",
+                            eval.display,
+                            decision_suffix(&eval.decision)
+                        ),
+                        false,
+                        None,
+                        false,
+                        0,
+                        Some(reason),
+                    )
+                    .await;
+                    return Ok(rules::deny_payload(
+                        source,
+                        reason,
+                        &agent_visible_command(&eval),
+                    ));
+                }
+                rules::Verdict::Ask { source, reason } => {
+                    // Approval gate (HTTP + approval.enabled). Three outcomes:
+                    // first call from a form-capable client → popup request;
+                    // retry with a valid accept → fall through to execution;
+                    // anything else → the historical fail-closed denial below.
+                    if let Some(gate) = &ctx.approval {
+                        let req = ctx
+                            .approval_request
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        let principal = ctx
+                            .principal_name
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone()
+                            .unwrap_or_else(|| {
+                                ctx.agent_name
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .clone()
+                            });
+                        if let Some((state, responses)) = &req.input {
+                            match gate.verify_retry(
+                                state,
+                                responses,
+                                &principal,
+                                tool_name,
+                                &eval.fingerprint,
+                            ) {
+                                Ok(()) => {
+                                    audit_flagged(
+                                    ctx,
+                                    clum_core::types::AuditAction::CommandAllowed,
+                                    host,
+                                    "",
+                                    None,
+                                    &format!(
+                                        "approval=accept source={source} scope={approval_host} cmd={}",
+                                        eval.display
+                                    ),
+                                    false,
+                                    None,
+                                    true,
+                                    0,
+                                    None,
+                                )
+                                .await;
+                                    // Approved: leave the verdict match and proceed
+                                    // to execution below (labelled block, not a
+                                    // loop — plain `break` is invalid in async fn).
+                                    break 'verdict;
+                                }
+                                Err(crate::approval::ApprovalRefusal::FingerprintMismatch) => {
+                                    let why = "approval was issued for a different call (fingerprint mismatch)";
+                                    audit_flagged(
+                                    ctx,
+                                    clum_core::types::AuditAction::CommandDenied,
+                                    host,
+                                    "",
+                                    None,
+                                    &format!(
+                                        "approval=invalid source={source} scope={approval_host} cmd={} why={why}",
+                                        eval.display
+                                    ),
+                                    false,
+                                    None,
+                                    false,
+                                    0,
+                                    Some(why),
+                                )
+                                .await;
+                                    return Ok(rules::deny_payload(
+                                        source,
+                                        why,
+                                        &agent_visible_command(&eval),
+                                    ));
+                                }
+                                Err(e) => {
+                                    let (tag, why) = match &e {
+                                        crate::approval::ApprovalRefusal::UserRefused(a) => (
+                                            format!("approval={a}"),
+                                            format!("user chose '{a}' in the approval dialog"),
+                                        ),
+                                        crate::approval::ApprovalRefusal::AlreadyConsumed => (
+                                            "approval=replay".to_string(),
+                                            "this approval was already used to execute once"
+                                                .to_string(),
+                                        ),
+                                        crate::approval::ApprovalRefusal::InvalidState(m) => {
+                                            ("approval=invalid".to_string(), m.clone())
+                                        }
+                                        crate::approval::ApprovalRefusal::FingerprintMismatch => {
+                                            unreachable!("handled by the dedicated arm above")
+                                        }
+                                    };
+                                    audit_flagged(
+                                    ctx,
+                                    clum_core::types::AuditAction::CommandDenied,
+                                    host,
+                                    "",
+                                    None,
+                                    &format!(
+                                        "{tag} source={source} scope={approval_host} cmd={} why={why}",
+                                        eval.display
+                                    ),
+                                    false,
+                                    None,
+                                    false,
+                                    0,
+                                    Some(&why),
+                                )
+                                .await;
+                                    return Ok(rules::deny_payload(
+                                        source,
+                                        &why,
+                                        &agent_visible_command(&eval),
+                                    ));
+                                }
+                            }
+                        }
+                        if req.client_supports_form {
+                            // First call: hand the transport a popup request. The
+                            // marker never reaches a client as JSON — the HTTP
+                            // handler converts it to InputRequiredResult.
+                            return Ok(gate.request(
+                                &eval.fingerprint,
+                                &principal,
+                                tool_name,
+                                &agent_visible_command(&eval),
+                                &approval_host,
+                                &format!("{source}: {reason}"),
+                            ));
+                        }
+                        // No form capability: fail closed with actionable guidance
+                        // instead of silently allowing or popup-ing into the void.
+                        let why = format!(
+                        "{reason} — this operation requires interactive approval, but the client did not declare form elicitation. Use an interactive client that supports MCP elicitation, or ask an administrator to adjust the rule/grant"
+                    );
                         audit_flagged(
                             ctx,
-                            clum_core::types::AuditAction::CommandAllowed,
+                            clum_core::types::AuditAction::CommandDenied,
                             host,
                             "",
                             None,
                             &format!(
-                                "allow rule={} scope={} cmd={}{}",
-                                d.source,
-                                approval_host,
-                                eval.display,
-                                decision_suffix(&eval.decision)
+                                "approval=unsupported source={source} scope={approval_host} cmd={}",
+                                eval.display
                             ),
                             false,
                             None,
-                            true,
+                            false,
                             0,
-                            None,
+                            Some(&why),
                         )
                         .await;
+                        return Ok(rules::deny_payload(
+                            source,
+                            &why,
+                            &agent_visible_command(&eval),
+                        ));
                     }
+                    // No approval gate: historical fail-closed denial (strict, or
+                    // stdio where MRTR is unavailable).
+                    audit_flagged(
+                        ctx,
+                        clum_core::types::AuditAction::CommandDenied,
+                        host,
+                        "",
+                        None,
+                        &format!(
+                            "deny source={source} scope={approval_host} cmd={} why={reason}",
+                            eval.display
+                        ),
+                        false,
+                        None,
+                        false,
+                        0,
+                        Some(reason),
+                    )
+                    .await;
+                    return Ok(rules::deny_payload(
+                        source,
+                        reason,
+                        &agent_visible_command(&eval),
+                    ));
                 }
-            }
-            rules::Verdict::Deny { source, reason } => {
-                audit_flagged(
-                    ctx,
-                    clum_core::types::AuditAction::CommandDenied,
-                    host,
-                    "",
-                    None,
-                    &format!(
-                        "deny rule={source} scope={approval_host} cmd={} why={reason}{}",
-                        eval.display,
-                        decision_suffix(&eval.decision)
-                    ),
-                    false,
-                    None,
-                    false,
-                    0,
-                    Some(reason),
-                )
-                .await;
-                return Ok(rules::deny_payload(
-                    source,
-                    reason,
-                    &agent_visible_command(&eval),
-                ));
-            }
-            rules::Verdict::Ask { source, reason } => {
-                // The approval channel was removed. In strict mode an `ask`
-                // verdict fails closed; permissive mode never reaches this arm
-                // because Ask is collapsed to Allow before the match.
-                audit_flagged(
-                    ctx,
-                    clum_core::types::AuditAction::CommandDenied,
-                    host,
-                    "",
-                    None,
-                    &format!(
-                        "deny source={source} scope={approval_host} cmd={} why={reason}",
-                        eval.display
-                    ),
-                    false,
-                    None,
-                    false,
-                    0,
-                    Some(reason),
-                )
-                .await;
-                return Ok(rules::deny_payload(
-                    source,
-                    reason,
-                    &agent_visible_command(&eval),
-                ));
             }
         }
     }
@@ -1158,6 +1339,10 @@ mod tests {
                 .expect("open policy store"),
             principal_name: Arc::new(std::sync::Mutex::new(Some("test".to_string()))),
             principal_kind: Arc::new(std::sync::Mutex::new(crate::policy::PrincipalKind::ApiKey)),
+            approval: None,
+            approval_request: Arc::new(std::sync::Mutex::new(
+                crate::approval::ApprovalRequest::default(),
+            )),
         };
         (ctx, tmp)
     }
@@ -1781,6 +1966,242 @@ action = "allow"
                 "permissive must not gate a normal write: {v}"
             ),
             Err(_) => { /* no bridge in tests: execution was reached */ }
+        }
+    }
+
+    // ── A1：form 弹窗审批 ────────────────────────────────────────────
+
+    const ASK_RULE_TOML: &str = r#"schema_version = 1
+[[rule]]
+id = "ask-restart"
+priority = 10
+tool = ["exec"]
+program = ["systemctl"]
+action = "ask"
+reason = "service change needs confirmation"
+"#;
+
+    async fn approval_ctx(supports_form: bool) -> (ToolContext, tempfile::TempDir) {
+        let (mut ctx, tmp) =
+            ctx_with_command_capability(&[crate::capability::Capability::CommandExec], None).await;
+        // Permissive on purpose: with the gate installed, ask must NOT be
+        // collapsed to allow.
+        *ctx.command_policy.write().unwrap() = crate::server_config::CommandPolicy::Permissive;
+        *ctx.rules.write().unwrap() =
+            clum_command_kb::RuleSet::from_toml_str(ASK_RULE_TOML).expect("rule set parses");
+        ctx.approval = Some(Arc::new(crate::approval::ApprovalGate::new(
+            std::time::Duration::from_secs(300),
+        )));
+        *ctx.approval_request.lock().unwrap() = crate::approval::ApprovalRequest {
+            client_supports_form: supports_form,
+            input: None,
+        };
+        (ctx, tmp)
+    }
+
+    fn ask_args() -> Value {
+        json!({ "host": "devhost", "command": "systemctl restart nginx" })
+    }
+
+    #[tokio::test]
+    async fn ask_with_gate_and_form_client_returns_popup_marker() {
+        let (ctx, _tmp) = approval_ctx(true).await;
+        let v = execute_tool(&ctx, "exec", ask_args(), &mut progress())
+            .await
+            .expect("popup marker envelope");
+        let marker = &v[crate::approval::APPROVAL_MARKER];
+        assert!(marker.is_object(), "expected popup marker: {v}");
+        let msg = marker["message"].as_str().unwrap();
+        assert!(msg.contains("systemctl restart nginx"), "{msg}");
+        assert!(msg.contains("ask-restart"), "{msg}");
+        assert!(marker["request_state"].as_str().is_some());
+    }
+
+    #[tokio::test]
+    async fn ask_without_form_capability_fails_closed() {
+        let (ctx, _tmp) = approval_ctx(false).await;
+        let v = execute_tool(&ctx, "exec", ask_args(), &mut progress())
+            .await
+            .expect("denial envelope");
+        assert_eq!(v["error_code"], json!("COMMAND_DENIED"));
+        assert!(
+            v["recovery_hint"].as_str().unwrap().contains("elicitation"),
+            "guidance must name the missing capability: {v}"
+        );
+        assert!(v.get(crate::approval::APPROVAL_MARKER).is_none());
+    }
+
+    #[tokio::test]
+    async fn decline_retry_denies_and_does_not_execute() {
+        let (ctx, _tmp) = approval_ctx(true).await;
+        let marker = execute_tool(&ctx, "exec", ask_args(), &mut progress())
+            .await
+            .unwrap();
+        let state = marker[crate::approval::APPROVAL_MARKER]["request_state"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        *ctx.approval_request.lock().unwrap() = crate::approval::ApprovalRequest {
+            client_supports_form: true,
+            input: Some((
+                state,
+                json!({ crate::approval::APPROVAL_KEY: { "action": "decline" } }),
+            )),
+        };
+        let v = execute_tool(&ctx, "exec", ask_args(), &mut progress())
+            .await
+            .expect("denial envelope");
+        assert_eq!(v["error_code"], json!("COMMAND_DENIED"));
+        assert!(v["recovery_hint"].as_str().unwrap().contains("decline"));
+    }
+
+    #[tokio::test]
+    async fn accept_retry_passes_the_gate_and_reaches_execution() {
+        let (ctx, _tmp) = approval_ctx(true).await;
+        let marker = execute_tool(&ctx, "exec", ask_args(), &mut progress())
+            .await
+            .unwrap();
+        let state = marker[crate::approval::APPROVAL_MARKER]["request_state"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        *ctx.approval_request.lock().unwrap() = crate::approval::ApprovalRequest {
+            client_supports_form: true,
+            input: Some((
+                state,
+                json!({ crate::approval::APPROVAL_KEY: { "action": "accept" } }),
+            )),
+        };
+        // No bridge in tests: reaching execution surfaces a transport error,
+        // NOT a COMMAND_DENIED envelope. That distinction is the assertion.
+        let result = execute_tool(&ctx, "exec", ask_args(), &mut progress()).await;
+        match result {
+            Ok(v) => assert_ne!(
+                v["error_code"],
+                json!("COMMAND_DENIED"),
+                "accept must pass the gate: {v}"
+            ),
+            Err(_) => { /* execution reached, no bridge */ }
+        }
+    }
+
+    #[tokio::test]
+    async fn accept_cannot_be_replayed() {
+        let (ctx, _tmp) = approval_ctx(true).await;
+        let marker = execute_tool(&ctx, "exec", ask_args(), &mut progress())
+            .await
+            .unwrap();
+        let state = marker[crate::approval::APPROVAL_MARKER]["request_state"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let input = Some((
+            state,
+            json!({ crate::approval::APPROVAL_KEY: { "action": "accept" } }),
+        ));
+        *ctx.approval_request.lock().unwrap() = crate::approval::ApprovalRequest {
+            client_supports_form: true,
+            input: input.clone(),
+        };
+        let _ = execute_tool(&ctx, "exec", ask_args(), &mut progress()).await;
+        // Second use of the same approval must be denied.
+        *ctx.approval_request.lock().unwrap() = crate::approval::ApprovalRequest {
+            client_supports_form: true,
+            input,
+        };
+        let v = execute_tool(&ctx, "exec", ask_args(), &mut progress())
+            .await
+            .expect("replay denial envelope");
+        assert_eq!(v["error_code"], json!("COMMAND_DENIED"));
+        assert!(v["recovery_hint"]
+            .as_str()
+            .unwrap()
+            .contains("already used"));
+    }
+
+    #[tokio::test]
+    async fn approval_for_one_command_cannot_execute_another() {
+        let (ctx, _tmp) = approval_ctx(true).await;
+        let marker = execute_tool(&ctx, "exec", ask_args(), &mut progress())
+            .await
+            .unwrap();
+        let state = marker[crate::approval::APPROVAL_MARKER]["request_state"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        *ctx.approval_request.lock().unwrap() = crate::approval::ApprovalRequest {
+            client_supports_form: true,
+            input: Some((
+                state,
+                json!({ crate::approval::APPROVAL_KEY: { "action": "accept" } }),
+            )),
+        };
+        // Different command, same rule → same ask arm, different fingerprint.
+        let v = execute_tool(
+            &ctx,
+            "exec",
+            json!({ "host": "devhost", "command": "systemctl stop nginx" }),
+            &mut progress(),
+        )
+        .await
+        .expect("fingerprint mismatch denial");
+        assert_eq!(v["error_code"], json!("COMMAND_DENIED"));
+        assert!(v["recovery_hint"]
+            .as_str()
+            .unwrap()
+            .contains("different call"));
+    }
+
+    #[tokio::test]
+    async fn approval_decision_is_written_to_the_audit_chain() {
+        let (ctx, _tmp) = approval_ctx(true).await;
+        let marker = execute_tool(&ctx, "exec", ask_args(), &mut progress())
+            .await
+            .unwrap();
+        let state = marker[crate::approval::APPROVAL_MARKER]["request_state"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        *ctx.approval_request.lock().unwrap() = crate::approval::ApprovalRequest {
+            client_supports_form: true,
+            input: Some((
+                state,
+                json!({ crate::approval::APPROVAL_KEY: { "action": "accept" } }),
+            )),
+        };
+        let _ = execute_tool(&ctx, "exec", ask_args(), &mut progress()).await;
+        let json = ctx
+            .audit_db
+            .query(
+                crate::audit::query::QueryParams {
+                    host: None,
+                    action: None,
+                    agent: None,
+                    since: None,
+                    until: None,
+                    success: None,
+                    limit: None,
+                    host_names: None,
+                },
+                crate::audit::query::OutputFormat::Json,
+            )
+            .await
+            .unwrap();
+        assert!(json.contains("approval=accept"), "{json}");
+        assert!(ctx.audit_db.verify_chain().await.unwrap().ok);
+    }
+
+    #[tokio::test]
+    async fn gate_absent_keeps_permissive_collapse() {
+        // approval.enabled=false (gate None): behaviour must be byte-identical
+        // to the historical permissive collapse — ask becomes allow.
+        let (ctx, _tmp) = approval_ctx(true).await;
+        let mut ctx = ctx;
+        ctx.approval = None;
+        let result = execute_tool(&ctx, "exec", ask_args(), &mut progress()).await;
+        match result {
+            Ok(v) => assert_ne!(v["error_code"], json!("COMMAND_DENIED"), "{v}"),
+            Err(_) => { /* execution reached */ }
         }
     }
 

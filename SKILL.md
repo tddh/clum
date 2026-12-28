@@ -681,8 +681,8 @@ clum 在执行命令前按规则裁决。默认 `permissive`：未命中显式 d
 
 要点：
 
-- **没有人工审批通道**。`APPROVAL_REQUIRED` / `APPROVAL_INVALID` / `approval_id` 已移除，只作为历史错误码出现在旧日志里。
-- `strict` 模式下，原先的 `ask` 一律直接拒绝（fail-closed），同样不产生审批。
+- **form 弹窗审批（`approval.enabled=true` 时）**：`ask` 裁决不再直接放行/拒绝，而是经 MCP elicitation 在用户端弹框，展示命令原文、主机范围、触发规则、发起人。**用户 Submit 后客户端自动重试，命令才执行**；Decline/Cancel 则返回 `COMMAND_DENIED`（recovery_hint 含 user chose 'decline'/'cancel'）。Agent 规则：**不要替用户决定**——弹框由用户本人操作；被 decline 后不要换写法绕过，也不要伪造重试凭证；同一批准一次性有效，重放会被拒（already used）。客户端不支持 form 弹窗时 fail-closed 拒绝并提示换交互式客户端或找管理员。
+- **默认关闭**（`approval.enabled=false`）：permissive 把 `ask` 视为放行，strict 直接拒绝——与历史行为一致。旧错误码 `APPROVAL_REQUIRED` / `APPROVAL_INVALID` / `approval_id` 只出现在旧日志里。
 - 破坏性清单（rm 关键路径、dd 块设备、mkfs/分区、关机、清防火墙、杀 init、解释器/xargs 包装）由 `config/command-rules.toml` 维护。它是**防误操作的护栏，不是安全边界**：`bash -c "$X"`、变量拼接、脚本文件仍可能绕过。
 - 只读命令直接执行；复合命令取最严：`ls && rm -rf /` 整体按 `rm` 处理。
 - `send_keys` 的参数会在裁决**之前**统一解码（`\x0a`/`\x0d` → 换行）；CR 按 Enter 切段，其余 C0 控制字符（Ctrl-U/Ctrl-W/ESC）记危险结构。

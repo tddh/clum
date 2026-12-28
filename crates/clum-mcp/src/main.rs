@@ -1,5 +1,6 @@
 #![recursion_limit = "512"]
 mod api_keys;
+mod approval;
 mod audit;
 mod audit_cli;
 mod bridge_store;
@@ -198,6 +199,17 @@ async fn main() -> anyhow::Result<()> {
 
     // OAuth settings are read once here; changing them requires a restart.
     let oauth_settings = file_config.oauth.clone();
+
+    // Approval settings: same read-once contract. Invalid values fail startup
+    // rather than silently disabling the gate.
+    file_config.approval.validate()?;
+    let approval_gate = if file_config.approval.enabled {
+        Some(Arc::new(approval::ApprovalGate::new(
+            std::time::Duration::from_secs(file_config.approval.ttl_secs),
+        )))
+    } else {
+        None
+    };
 
     // Merge: CLI > config file > defaults
     // Resolve methods and token map first (they borrow file_config)
@@ -407,6 +419,9 @@ async fn main() -> anyhow::Result<()> {
         policy: Arc::clone(&policy),
         principal_name: Arc::new(std::sync::Mutex::new(None)),
         principal_kind: Arc::new(std::sync::Mutex::new(crate::policy::PrincipalKind::ApiKey)),
+        // stdio keeps None (no MRTR); the HTTP branch installs the gate below.
+        approval: None,
+        approval_request: Arc::new(std::sync::Mutex::new(approval::ApprovalRequest::default())),
     });
 
     match cli.mode.as_str() {
@@ -490,6 +505,15 @@ async fn main() -> anyhow::Result<()> {
 
             let key_store = api_keys::ApiKeyStore::open(&db_path)?;
             let listen_str = listen.as_deref().unwrap_or("0.0.0.0:9788");
+            // The popup path needs MRTR, which only the HTTP transport speaks.
+            // Install the gate on a per-mode clone; stdio keeps `None`.
+            let ctx = if let Some(gate) = approval_gate {
+                let mut http_ctx = ctx.as_ref().clone();
+                http_ctx.approval = Some(gate);
+                Arc::new(http_ctx)
+            } else {
+                ctx
+            };
             http_server::run_http_server(
                 ctx,
                 listen_str,
@@ -512,6 +536,14 @@ async fn main() -> anyhow::Result<()> {
                     "oauth.enabled=true is IGNORED in stdio mode: OAuth needs the HTTP surface \
                      (metadata document + WWW-Authenticate challenge). Run with --mode http, \
                      or set oauth.enabled=false to silence this warning."
+                );
+            }
+            if file_config.approval.enabled {
+                tracing::warn!(
+                    "approval.enabled=true is IGNORED in stdio mode: the approval popup needs \
+                     MRTR (InputRequiredResult), which only the HTTP transport speaks. `ask` \
+                     verdicts keep their fail-closed denial here. Run with --mode http, or set \
+                     approval.enabled=false to silence this warning."
                 );
             }
             let tools_definition = schema::tools_definition();

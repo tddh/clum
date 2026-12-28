@@ -5,11 +5,12 @@ use serde::Deserialize;
 
 /// 命令规则引擎的运行策略。
 ///
-/// - `permissive`（默认）：`allow` / `deny` 两态。所有原本的 `ask` 一律视为
-///   放行，不创建审批、不要求 server CLI。破坏性命令由 `command-rules.toml`
-///   的显式 `deny` 规则拦截。
-/// - `strict`（legacy）：保留原三态语义。审批通道已移除，`ask` 直接拒绝
-///   （fail-closed），因此 strict 是「更严格」，不是「人工审批」。
+/// - `permissive`（默认）：`approval.enabled=false` 时是 `allow` / `deny`
+///   两态，所有 `ask` 一律放行；`approval.enabled=true` 时 `ask` 走 form
+///   弹窗审批（客户端不支持则 fail-closed 拒绝）。破坏性命令由
+///   `command-rules.toml` 的显式 `deny` 规则拦截。
+/// - `strict`（legacy）：`approval.enabled=false` 时 `ask` 直接拒绝
+///   （fail-closed）；`approval.enabled=true` 时同样走弹窗审批。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CommandPolicy {
@@ -34,8 +35,9 @@ pub struct ServerConfig {
     pub command_rules_file: Option<String>,
     pub command_kb_file: Option<String>,
 
-    /// 命令裁决策略。`permissive`（默认）只拦显式 deny；`strict` 把 ask 视为
-    /// 拒绝。审批通道已移除，两种模式都不需要人工批准。
+    /// 命令裁决策略。`approval.enabled=false`（默认）时 permissive 只拦显式
+    /// deny、strict 把 ask 视为拒绝；`approval.enabled=true` 时 ask 走 form
+    /// 弹窗审批（见 `approval:` 段）。
     #[serde(default)]
     pub command_policy: CommandPolicy,
     pub static_dir: Option<String>,
@@ -73,6 +75,52 @@ pub struct ServerConfig {
     /// the server API-key-only. Read once at startup; changes need a restart.
     #[serde(default)]
     pub oauth: crate::oauth::OAuthSettings,
+
+    /// Interactive form approval for `ask` verdicts. Absent or `enabled: false`
+    /// keeps the historical behaviour exactly (permissive collapses ask to
+    /// allow; strict denies ask). Read once at startup; changes need a restart.
+    #[serde(default)]
+    pub approval: ApprovalSettings,
+}
+
+/// Form-elicitation approval settings (`approval:` block).
+#[derive(Debug, Clone, Deserialize)]
+pub struct ApprovalSettings {
+    /// Off by default: enabling changes what an `ask` verdict does, so it must
+    /// be an explicit operator decision, never a side effect of upgrading.
+    #[serde(default)]
+    pub enabled: bool,
+    /// How long a sealed approval request stays valid — the user's thinking
+    /// time between the popup and the retry. Bounded so a stale approval
+    /// cannot be replayed much later.
+    #[serde(default = "default_approval_ttl_secs")]
+    pub ttl_secs: u64,
+}
+
+fn default_approval_ttl_secs() -> u64 {
+    300
+}
+
+impl Default for ApprovalSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            ttl_secs: default_approval_ttl_secs(),
+        }
+    }
+}
+
+impl ApprovalSettings {
+    /// Startup validation: a zero TTL would seal already-expired states.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.enabled && self.ttl_secs == 0 {
+            anyhow::bail!("approval.ttl_secs must be positive when approval is enabled");
+        }
+        if self.ttl_secs > 86_400 {
+            anyhow::bail!("approval.ttl_secs must be at most 86400 (one day)");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -199,6 +247,7 @@ impl Default for ServerConfig {
             recordings_max_size_mb: default_recordings_max_size_mb(),
             file_transfer: FileTransferConfig::default(),
             oauth: crate::oauth::OAuthSettings::default(),
+            approval: ApprovalSettings::default(),
         }
     }
 }

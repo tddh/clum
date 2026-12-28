@@ -131,7 +131,8 @@
 
 ## 14. 命令规则引擎（permissive / strict）
 
-> **2026-10 变更**：审批运行时已移除（`approvals` 模块、`clum-mcp approval`、elicitation、`approval_id`）。默认策略为 `permissive`：只有显式 `deny` 拦截，`ask` 一律放行。`strict` 模式下 `ask` 直接拒绝。命令规则是**防误操作护栏，不是安全边界**。
+> **2026-10 变更**：旧审批运行时移除（`approvals` 模块、`clum-mcp approval`、`approval_id`）。
+> **2026-12-28 重建（A1）**：`approval.enabled=true` 时 `ask` 走 MCP form elicitation 弹窗（MRTR，仅 HTTP 路径）：Agent 展示风险（命令/主机/规则/发起人），Submit 才执行，Decline/Cancel 拒绝；requestState 由 rmcp HMAC 签名（TTL 可配），绑定 principal+tool+调用指纹，一次性消费（内存 nonce，重启即失效）；客户端未声明 form 能力时 fail-closed 拒绝并给指引，绝不静默放行。默认 `enabled=false`：permissive 把 `ask` 视为放行、strict 直接拒绝，与历史行为逐字节一致。stdio 无 MRTR，开启时打 warn 并保持拒绝。命令规则是**防误操作护栏，不是安全边界**。
 
 1. **默认放行（permissive）**：未知命令、KB 的 `ask`、解析失败全部放行；只有 `config/command-rules.toml` 的显式 `deny` 拦截。`strict` 模式下 `ask` → `deny`（fail-closed）。`KbFile.default_effect` 是 `Option<Effect>`，运行期 overlay 可以覆盖（`merge_overlay_str`），`config/command-kb.toml` 用 `default_effect = "allow"` 表达 permissive 默认值。
 2. **聚合取最严**：复合命令按 `Deny > Ask > Allow` 取最严，由 `clum-command-kb` 的 `Effect` 派生 `Ord` + `max()` 保证，不是调用方约定。**多主机同理**：`batch_exec` 的每个目标主机组各评估一次，跨组取最严，因此"任一主机命中严规则"即整体从严。**主机组未知时**：`deny` / `ask` 规则仍然匹配（从严，避免组信息缺失导致 prod 规则失效）；组限定的 `allow` 规则**跳过**（否则 `host_group=["dev"] allow` 会放行所有组未知主机），回落到知识库（未知 → `ask`）。

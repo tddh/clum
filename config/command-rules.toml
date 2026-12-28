@@ -3,7 +3,9 @@
 # 动作：deny（直接拦截）/ allow（放行）。
 # - permissive（默认）：未命中任何规则即执行；`ask` 视为放行。
 # - strict：`ask` 直接拒绝；未命中且 KB 未收录同样拒绝。
-# 规则按 priority 升序评估，首个命中生效。审批运行时已移除，不存在人工批准。
+# 规则按 priority 升序评估，首个命中生效。approval.enabled=true 时 ask 触发
+# Agent 端 form 弹窗审批（Submit 执行 / Decline、Cancel 拒绝）；默认关闭时
+# permissive 把 ask 视为放行、strict 直接拒绝。
 # 权限层（authorize 的 capability + selector）先于本文件生效——本文件是权限之后的第二道闸。
 # 命令规则是防误操作护栏，不是安全边界。
 
@@ -29,7 +31,7 @@ schema_version = 1
 # host_group = ["prod"]
 # argv_regex = "^(systemctl (restart|stop|disable)|docker (rm|stop|kill)|kubectl (delete|drain))"
 # action = "deny"
-# reason = "生产环境变更默认拒绝（审批通道已移除）"
+# reason = "生产环境变更默认拒绝（如需人工确认，改 action=ask 并开启 approval.enabled）"
 
 # ───────── 示例：堵住无命令载荷的旁路通道（默认关闭）─────────
 # paste_buffer 的内容在远端缓冲区，拿不到命令文本，默认**不裁决**
@@ -63,7 +65,7 @@ schema_version = 1
 #
 # 定位：防误操作 / 防模型幻觉，**不是安全边界**。变量拼接、脚本文件、
 # base64、`bash -c "$X"` 等仍可绕过；真正的边界是 agent key 的权限范围
-# 和「agent 不以 root 运行」。审批通道已移除，命中 deny 直接拒绝。
+# 和「agent 不以 root 运行」。命中 deny 直接拒绝，不受审批开关影响。
 
 # 只读的磁盘查看命令先放行（priority 更小，先评估）。
 [[rule]]

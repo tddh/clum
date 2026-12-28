@@ -133,3 +133,18 @@ token_ttl_hours: 24
 # "ci" rather than a person, so label them):
 #   clum-mcp principal list
 #   clum-mcp principal set-display --key ci --display "发布机器人"
+
+# ── Interactive form approval (A1, 2026-12-28) ──
+# Off by default: enabling changes what an `ask` verdict does, so it must be
+# an explicit operator decision. When enabled, an `ask` verdict (command rule
+# or a require_approval grant) returns an MCP form elicitation instead of
+# executing: the agent's UI shows the command, host scope, rule and initiator,
+# and only the user's Submit lets the retried call execute. Decline/Cancel
+# deny. Clients without form elicitation are denied with guidance (fail-closed).
+# HTTP transport only (MRTR); stdio logs a warning and keeps denying `ask`.
+# Read once at startup; changes need a restart.
+# approval:
+#   enabled: true
+#   # How long the sealed approval stays valid (the user's thinking time).
+#   # One-time use is enforced in-memory; a restart invalidates all states.
+#   ttl_secs: 300

@@ -183,6 +183,24 @@ impl ServerHandler for ClumServer {
         let progress_token = context.meta.get_progress_token();
         let key_store = Arc::clone(&self.key_store);
         let oauth_enabled = self.oauth_enabled;
+        // Approval inputs, read before `context` is moved into the async block.
+        // Capabilities come from this request's _meta (2026-07-28) with a
+        // legacy-handshake fallback; a client that declared nothing gets the
+        // fail-closed path, never a popup into the void.
+        let approval_request = crate::approval::ApprovalRequest {
+            client_supports_form: context
+                .client_capabilities()
+                .and_then(|c| c.elicitation)
+                .and_then(|e| e.form)
+                .is_some(),
+            input: match (&request.request_state, &request.input_responses) {
+                (Some(state), Some(responses)) => Some((
+                    state.clone(),
+                    serde_json::to_value(responses).unwrap_or(serde_json::Value::Null),
+                )),
+                _ => None,
+            },
+        };
 
         async move {
             match identity {
@@ -208,9 +226,38 @@ impl ServerHandler for ClumServer {
                     }
                 }
             }
+            *ctx.approval_request
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = approval_request;
             let mut reporter = crate::progress::ProgressReporter::new_peer(progress_token, peer);
             match tools::execute_tool(&ctx, &tool_name, args, &mut reporter).await {
                 Ok(mut result) => {
+                    // Approval popup request → MRTR InputRequiredResult. The
+                    // marker is internal; it must never leak as plain JSON.
+                    if let Some(marker) = result.get(crate::approval::APPROVAL_MARKER).cloned() {
+                        let message = marker["message"].as_str().unwrap_or("").to_string();
+                        let state = marker["request_state"].as_str().unwrap_or("").to_string();
+                        let elicit = rmcp::model::ElicitRequest::new(
+                            rmcp::model::ElicitRequestParams::FormElicitationParams {
+                                meta: None,
+                                message,
+                                requested_schema: rmcp::model::ElicitationSchema::new(
+                                    Default::default(),
+                                ),
+                            },
+                        );
+                        let mut input_requests = rmcp::model::InputRequests::new();
+                        input_requests.insert(
+                            crate::approval::APPROVAL_KEY.to_string(),
+                            rmcp::model::InputRequest::Elicitation(elicit),
+                        );
+                        return Ok(CallToolResponse::InputRequired(
+                            rmcp::model::InputRequiredResult::new(
+                                Some(input_requests),
+                                Some(state),
+                            ),
+                        ));
+                    }
                     crate::error::enrich_error(&mut result);
                     let is_error = result.get("ok").and_then(|v| v.as_bool()) == Some(false);
                     let text = result.to_string();

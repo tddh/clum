@@ -23,7 +23,7 @@
 | CLI relay 按 purpose 判定 capability（term/forward/push/pull/list） | `quic_server.rs` |
 | `require_approval` 升级为 `ask`（permissive 放行 / strict 拒绝） | `tools/mod.rs::escalate_to_ask` |
 | 策略变更写入审计哈希链 | `policy_cli.rs` |
-| ~~elicitation 审批~~（2026-10 移除） | — |
+| elicitation 审批（2026-10 移除，**2026-12-28 以 form 弹窗重建**：`approval.enabled`，见 INVARIANTS §14） | ask 裁决 → Agent 弹窗，Submit 才执行 |
 | HTTP `/recordings` 接入 `recording:read` + selector | `http_server.rs` 认证中间件 |
 | 无 host 工具按 role selector 过滤 | `tools/mod.rs::allowed_host_names` |
 | `command:read` 只读执行（白名单、默认拒绝） | `capability.rs` + `tools/mod.rs` + `clum-command-kb` |
