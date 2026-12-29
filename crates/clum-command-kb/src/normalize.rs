@@ -64,6 +64,51 @@ struct Marker {
 ///
 /// 解析失败/ERROR 节点不在此处兜底——`normalize` 主体对引号未闭合等仍 fail-closed。
 /// 双引号内的 `>` 是 `string` 节点内容，AST 不会当成重定向，天然免疫误伤。
+/// 静态可验证的安全重定向目标：黑洞与标准流，不写真实文件。
+/// 只认精确字面量——变量/替换/通配/拼接的目标一律仍按文件重定向处理。
+const SAFE_REDIRECT_TARGETS: &[&str] = &[
+    "/dev/null",
+    "/dev/stdout",
+    "/dev/stderr",
+    "/dev/fd/1",
+    "/dev/fd/2",
+];
+
+/// 从重定向节点提取静态字面量目标；非静态（展开/替换/拼接）返回 None。
+fn static_redirect_target<'a>(node: tree_sitter::Node<'a>, input: &'a str) -> Option<&'a str> {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        match child.kind() {
+            "word" => return Some(&input[child.byte_range()]),
+            "string" => {
+                // 双引号包裹：仅当内容是单一 string_content（无展开）才算静态。
+                let mut inner = child.walk();
+                let mut text: Option<&str> = None;
+                for part in child.children(&mut inner) {
+                    if part.kind() == "string_content" {
+                        if text.is_some() {
+                            return None; // 多段内容，保守
+                        }
+                        text = Some(&input[part.byte_range()]);
+                    } else if part.kind() != "\"" {
+                        return None; // 含展开等动态成分
+                    }
+                }
+                return text;
+            }
+            "raw_string" => {
+                let t = &input[child.byte_range()];
+                return t.strip_prefix('\'').and_then(|s| s.strip_suffix('\''));
+            }
+            "expansion" | "simple_expansion" | "command_substitution" | "concatenation" => {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn ast_redirect_markers(input: &str) -> Vec<Marker> {
     let mut parser = tree_sitter::Parser::new();
     if parser
@@ -111,7 +156,14 @@ fn ast_redirect_markers(input: &str) -> Vec<Marker> {
                     }
                 }
                 let is_fd_only = has_dup_op && (target_is_dash || !names_file);
-                if !is_fd_only && names_file {
+                // 安全目标豁免：`> /dev/null`、`2>/dev/null`、`> /dev/stdout` 等
+                // 写黑洞/标准流，不产生真实文件副作用，不是危险结构。
+                // 仅静态字面量精确匹配；`> $LOG`、`> /dev/nullx` 仍标。
+                let safe_target = !is_fd_only
+                    && names_file
+                    && static_redirect_target(node, input)
+                        .is_some_and(|t| SAFE_REDIRECT_TARGETS.contains(&t));
+                if !is_fd_only && names_file && !safe_target {
                     markers.push(Marker {
                         pos: node.start_byte(),
                         len: node.end_byte() - node.start_byte(),
@@ -582,11 +634,10 @@ mod tests {
             "cmd &> file.log",
             "cmd &>> file.log",
             "cmd < input.txt",
-            "cmd > /dev/null", // 安全目标也标（保守，由规则层按需放行）
         ] {
             assert!(has_redirect(cmd), "`{cmd}` 应是 Redirection hazard");
         }
-        // fd 复制 / 关闭 / here-string → 不标
+        // fd 复制 / 关闭 / here-string / 安全目标 → 不标
         for cmd in [
             "cmd 2>&1",
             "cmd >&2",
@@ -595,8 +646,42 @@ mod tests {
             "grep x <<< str",
             "echo \"a > b\"",
             "printf \"x->y\"",
+            "cmd > /dev/null",
+            "cmd 2>/dev/null",
+            "cmd > /dev/null 2>&1",
+            "cmd > /dev/stdout",
+            "cmd > /dev/stderr",
+            "cmd > /dev/fd/1",
+            "cmd > /dev/fd/2",
+            "cmd > \"/dev/null\"",
+            "cmd > '/dev/null'",
         ] {
             assert!(!has_redirect(cmd), "`{cmd}` 不应是 Redirection hazard");
+        }
+    }
+
+    /// 安全目标豁免只认静态字面量：动态/形似目标仍标（fail-closed）。
+    #[test]
+    fn safe_redirect_target_is_static_only() {
+        let has_redirect = |cmd: &str| {
+            normalize(cmd)
+                .unwrap()
+                .commands
+                .iter()
+                .any(|c| c.hazards.contains(&Hazard::Redirection))
+        };
+        for cmd in [
+            "cmd > $LOG",              // 变量目标
+            "cmd > /dev/nullx",        // 形似但非安全目标
+            "cmd > /dev/null/../x",    // 路径拼接
+            "cmd > \"/dev/$X\"",       // 引号内含展开
+            "cmd > $(echo /dev/null)", // 命令替换目标
+            "cmd > /dev/nul*",         // 通配
+        ] {
+            assert!(
+                has_redirect(cmd),
+                "`{cmd}` 动态/形似目标应仍是 Redirection hazard"
+            );
         }
     }
 

@@ -37,6 +37,12 @@ pub struct CommandEntry {
     /// 默认 false（fail-closed）。
     #[serde(default)]
     pub read_only: Option<bool>,
+    /// 带值选项声明（如 ip 的 `-netns`、kubectl 的 `--kubeconfig`）。
+    /// 子命令匹配时跳过「选项+值」两个 token，使 `ip -netns ns link show`
+    /// 能正确归到 `link show`。未声明的带值选项其值会留在位置词里，
+    /// 匹配落空 → 落默认 effect（fail-closed，不会误放）。
+    #[serde(default)]
+    pub value_flags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -74,6 +80,40 @@ pub struct KnowledgeBase {
 
 fn basename(program: &str) -> &str {
     program.rsplit('/').next().unwrap_or(program)
+}
+
+/// 提取位置词（子命令候选）：跳过选项 token，`--` 之后全是操作数。
+///
+/// 形状是通用机制（`-` 开头即选项）；「哪个选项带值」是程序知识，由
+/// `value_flags` 声明——声明者跳「选项+值」，未声明者其值留在位置词里，
+/// 子命令匹配落空 → 默认 effect（fail-closed）。`--opt=value` 粘连形态
+/// 天然是一个 token，直接跳。dangerous_flags 检查不走这里，仍扫全部 args。
+fn positional_args<'a>(
+    args: &'a [String],
+    value_flags: &[String],
+    subcommand_tokens: &[String],
+) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            out.extend(args[i + 1..].iter().map(|s| s.as_str()));
+            break;
+        }
+        // KB 子命令名里声明过的 token（如 `--help`）是合法子命令，不跳过。
+        if a.starts_with('-') && a != "-" && !subcommand_tokens.iter().any(|t| t == a) {
+            let name = a.split('=').next().unwrap_or(a);
+            if !a.contains('=') && value_flags.iter().any(|f| f == name) {
+                i += 1; // 跳过该选项的值
+            }
+            i += 1;
+            continue;
+        }
+        out.push(a);
+        i += 1;
+    }
+    out
 }
 
 impl KnowledgeBase {
@@ -142,21 +182,38 @@ impl KnowledgeBase {
             return (self.default_effect, "unknown".to_string(), false);
         };
 
-        // 子命令匹配，取最长命中。
-        // `name` 既可表示多 token 子命令序列（args 以其为前缀，如 ["rollout", "restart"]），
-        // 也可表示一组同义子命令（任一元素等于 args[0]，如 ["get", "logs", "describe"]）。
+        // 子命令匹配，取最长命中。按**位置词**匹配（跳过选项 token），
+        // 使 `ip -d link show`、`kubectl --kubeconfig=x get pods` 这类
+        // 选项插在子命令前的写法能正确归类。无选项时位置词 == args，
+        // 既有行为不变。
+        // `name` 既可表示多 token 子命令序列（位置词以其为前缀，如 ["rollout", "restart"]），
+        // 也可表示一组同义子命令（任一元素等于首个位置词，如 ["get", "logs", "describe"]）。
+        let subcommand_tokens: Vec<String> = entry
+            .subcommand
+            .iter()
+            .flat_map(|s| s.name.iter().cloned())
+            .collect();
+        let positionals = positional_args(args, &entry.value_flags, &subcommand_tokens);
         let mut best: Option<(&SubcommandEntry, usize)> = None;
         for sub in &entry.subcommand {
             let matched_len = match sub.mode {
                 SubcommandMode::Sequence => {
-                    if args.starts_with(sub.name.as_slice()) {
+                    if positionals.len() >= sub.name.len()
+                        && positionals[..sub.name.len()]
+                            .iter()
+                            .zip(&sub.name)
+                            .all(|(a, b)| *a == b.as_str())
+                    {
                         sub.name.len()
                     } else {
                         continue;
                     }
                 }
                 SubcommandMode::Any => {
-                    if args.first().is_some_and(|a| sub.name.contains(a)) {
+                    if positionals
+                        .first()
+                        .is_some_and(|a| sub.name.iter().any(|n| n == a))
+                    {
                         1
                     } else {
                         continue;
@@ -598,6 +655,54 @@ effect = "deny"
         }
     }
 
+    /// ip 命令读写分类：只读查询放行，改网络配置的子命令保持 ask。
+    /// 带值选项（-netns）与无值选项（-d/-json）插在子命令前都能正确归类。
+    #[test]
+    fn ip_readonly_queries_allow_writes_ask() {
+        let kb = KnowledgeBase::builtin().unwrap();
+        let args = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+
+        for cmd in [
+            &["link", "show"][..],
+            &["-d", "link", "show"][..],
+            &["addr", "show"][..],
+            &["route", "get", "1.1.1.1"][..],
+            &["-json", "route", "show"][..],
+            &["neigh", "show"][..],
+            &["netns", "list"][..],
+            &["-netns", "foo", "link", "show"][..],
+            &["-n", "foo", "addr", "show"][..],
+        ] {
+            let (effect, _, read_only) = kb.lookup_with_meta("ip", &args(cmd));
+            assert_eq!(effect, Effect::Allow, "ip {} 应放行", cmd.join(" "));
+            assert!(read_only, "ip {} 应标记只读", cmd.join(" "));
+        }
+
+        for cmd in [
+            &["link", "set", "eth0", "down"][..],
+            &["-d", "link", "set", "eth0", "down"][..],
+            &["addr", "add", "1.2.3.4/24", "dev", "eth0"][..],
+            &["route", "add", "default", "via", "1.1.1.1"][..],
+            &["route", "flush", "cache"][..],
+            &["netns", "exec", "foo", "ip", "link"][..],
+            &["-netns", "foo", "link", "set", "eth0", "down"][..],
+        ] {
+            assert_eq!(
+                kb.lookup("ip", &args(cmd)).0,
+                Effect::Ask,
+                "ip {} 是写操作，必须保持 ask",
+                cmd.join(" ")
+            );
+        }
+
+        // kubectl 带全局选项的只读查询
+        let (e, _, _) = kb.lookup_with_meta(
+            "kubectl",
+            &args(&["--kubeconfig", "/root/.kube/config", "get", "pods", "-A"]),
+        );
+        assert_eq!(e, Effect::Allow);
+    }
+
     /// 文档中的知识库条数必须与 `builtin()` 的实际条数一致。
     /// 历史漂移：README 写 1,663（三层加和未去重），实际是 1,594。
     #[test]
@@ -676,5 +781,102 @@ effect = "deny"
             readme_zh.contains(&format!("{formatted} 条知识库")),
             "README.zh.md 的条数应与 builtin()={n} 一致（{formatted}）"
         );
+    }
+
+    const SKIP_SAMPLE: &str = r#"
+schema_version = 1
+default_effect = "ask"
+
+[[command]]
+name = "ip"
+effect = "ask"
+value_flags = ["-netns", "-n"]
+  [[command.subcommand]]
+  name = ["link", "show"]
+  mode = "sequence"
+  effect = "allow"
+  read_only = true
+  [[command.subcommand]]
+  name = ["link", "set"]
+  mode = "sequence"
+  effect = "ask"
+
+[[command]]
+name = "kubectl"
+effect = "ask"
+value_flags = ["--kubeconfig", "--namespace", "-n"]
+  [[command.subcommand]]
+  name = ["get", "logs"]
+  effect = "allow"
+  [[command.subcommand]]
+  name = ["delete"]
+  effect = "ask"
+
+[[command]]
+name = "rm"
+effect = "ask"
+dangerous_flags = ["-f", "--force"]
+escalate_to = "deny"
+"#;
+
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// 选项插在子命令前：按位置词匹配正确归类。
+    #[test]
+    fn subcommand_matching_skips_option_tokens() {
+        let kb = KnowledgeBase::from_toml_str(SKIP_SAMPLE).unwrap();
+        // 无值选项直接跳
+        let (e, src, ro) = kb.lookup_with_meta("ip", &args(&["-d", "link", "show"]));
+        assert_eq!(e, Effect::Allow);
+        assert!(src.contains("ip link show"));
+        assert!(ro);
+        // 声明的带值选项跳「选项+值」
+        let (e, _, _) = kb.lookup_with_meta("ip", &args(&["-netns", "foo", "link", "show"]));
+        assert_eq!(e, Effect::Allow);
+        let (e, _, _) = kb.lookup_with_meta("ip", &args(&["-n", "foo", "link", "show"]));
+        assert_eq!(e, Effect::Allow);
+        // 写子命令仍 ask
+        let (e, _, _) = kb.lookup_with_meta("ip", &args(&["-d", "link", "set", "eth0", "down"]));
+        assert_eq!(e, Effect::Ask);
+        // kubectl 粘连与分离写法
+        let (e, _, _) = kb.lookup_with_meta("kubectl", &args(&["--kubeconfig=/x", "get", "pods"]));
+        assert_eq!(e, Effect::Allow);
+        let (e, _, _) =
+            kb.lookup_with_meta("kubectl", &args(&["--kubeconfig", "/x", "get", "pods"]));
+        assert_eq!(e, Effect::Allow);
+        let (e, _, _) =
+            kb.lookup_with_meta("kubectl", &args(&["-n", "kube-system", "get", "pods"]));
+        assert_eq!(e, Effect::Allow);
+        let (e, _, _) =
+            kb.lookup_with_meta("kubectl", &args(&["--namespace", "ns", "delete", "pod"]));
+        assert_eq!(e, Effect::Ask);
+    }
+
+    /// 未声明的带值选项：值污染位置词 → 匹配落空 → 默认 effect（fail-closed）。
+    #[test]
+    fn undeclared_value_flag_fails_closed() {
+        let kb = KnowledgeBase::from_toml_str(SKIP_SAMPLE).unwrap();
+        // `-rcvbuf` 未声明带值，其值留在位置词里，link show 匹配不上
+        let (e, src, _) = kb.lookup_with_meta("ip", &args(&["-rcvbuf", "1024", "link", "show"]));
+        assert_eq!(e, Effect::Ask);
+        assert_eq!(src, "kb:ip");
+    }
+
+    /// `--` 之后全是操作数；dangerous_flags 不受选项跳过影响。
+    #[test]
+    fn double_dash_and_dangerous_flags_unaffected() {
+        let kb = KnowledgeBase::from_toml_str(SKIP_SAMPLE).unwrap();
+        // rm -- -rf：-- 后 -rf 是操作数，但 dangerous_flags 扫全 args 仍命中 -f 簇？
+        // -rf 含 f → 命中 dangerous_flags → deny（防线不动）
+        let (e, _, _) = kb.lookup_with_meta("rm", &args(&["--", "-rf", "/tmp/x"]));
+        assert_eq!(e, Effect::Deny);
+        // 无危险 flag 的 rm 仍 ask
+        let (e, _, _) = kb.lookup_with_meta("rm", &args(&["--", "file"]));
+        assert_eq!(e, Effect::Ask);
+        // kubectl get 带 --force（未声明 dangerous_flags）不升格，仍 allow
+        let (e, _, _) = kb.lookup_with_meta("kubectl", &args(&["get", "pods", "--no-headers"]));
+        assert_eq!(e, Effect::Allow);
     }
 }

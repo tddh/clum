@@ -109,7 +109,7 @@ graph LR
 | **操作审计**    | SQLite 审计日志 + bridge 端 PTY 全量录制（asciinema v2 内容，X25519 + AES-256-GCM 静态加密）+ 事件日志 + 推送/定期同步 + `clum-cli replay` 回放 |
 | **终端状态感知**  | `capture_pane`、`exec`、`wait_for_text`、`wait_stable`、`pane_info` 返回 `terminal_state`（ready/running/editor/pager/password/confirm/repl/unknown）和光标位置，让 AI Agent 理解终端当前状态 |
 | **exec 安全检查** | `exec` 在终端非 `ready` 状态时拒绝执行（如在 vim、less、密码提示中），状态检测不可用（连接错误或旧版 bridge）时同样拒绝（fail-closed），返回 `refused: true` 并给出操作建议，防止命令注入到非 shell 上下文 |
-| **命令规则引擎** | 执行前按 **`permissive`（默认）/ `strict`** 两种策略裁决（`clum-command-kb`）。quote-aware 归一化切分 `&&`/`;`/`\|`/重定向/命令替换，并剥离 `sudo`/`env`/`timeout` 等包装器；复合命令取**最严**。permissive 下未命中显式 `deny` 即执行；破坏性清单在 `config/command-rules.toml`（rm 关键路径、dd 块设备、mkfs/分区、关机、清防火墙、杀 init、解释器/xargs 包装）。**无人工审批通道**；策略维度为 工具 × 程序 × argv 正则 × **主机组** × **调用者组**。1,607 条知识库保留为 legacy 参考（permissive 下不影响裁决），`read_only` 标注继续服务 `command:read` |
+| **命令规则引擎** | 执行前按 **`permissive`（默认）/ `strict`** 两种策略裁决（`clum-command-kb`）。quote-aware 归一化切分 `&&`/`;`/`\|`/重定向/命令替换，并剥离 `sudo`/`env`/`timeout` 等包装器；复合命令取**最严**。permissive 下未命中显式 `deny` 即执行；破坏性清单在 `config/command-rules.toml`（rm 关键路径、dd 块设备、mkfs/分区、关机、清防火墙、杀 init、解释器/xargs 包装）。**无人工审批通道**；策略维度为 工具 × 程序 × argv 正则 × **主机组** × **调用者组**。1,608 条知识库保留为 legacy 参考（permissive 下不影响裁决），`read_only` 标注继续服务 `command:read` |
 
 PTY 透传模式直接转发原始终端字节——当远端应用启用鼠标模式时（如 vim、htop），鼠标事件自然透传生效。
 

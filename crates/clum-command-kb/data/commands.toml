@@ -1047,12 +1047,210 @@ name = "kubectl"
 effect = "ask"
 arity = 2
 source = "manual(clum): read-only subcommands; mutations stay ask"
+value_flags = ["--kubeconfig", "--context", "--cluster", "--user", "--namespace", "-n", "--as", "--as-group", "--token", "--server", "-s", "--certificate-authority", "--client-certificate", "--client-key", "--cache-dir"]
   [[command.subcommand]]
   name = ["get", "describe", "logs", "explain", "version", "api-resources"]
   effect = "allow"
   read_only = true
   [[command.subcommand]]
   name = ["apply", "create", "edit", "patch", "scale", "rollout", "exec", "cp", "port-forward", "delete", "drain", "cordon", "taint", "replace"]
+  effect = "ask"
+
+[[command]]
+name = "ip"
+effect = "ask"
+source = "manual(clum): 只读查询放行；改网络配置的子命令保持 ask（断网风险）"
+value_flags = ["-netns", "-n", "-rcvbuf", "-resolve", "-family", "-f"]
+  # ── 只读查询 → allow + read_only ──
+  [[command.subcommand]]
+  name = ["link", "show"]
+  mode = "sequence"
+  effect = "allow"
+  read_only = true
+  [[command.subcommand]]
+  name = ["link", "list"]
+  mode = "sequence"
+  effect = "allow"
+  read_only = true
+  [[command.subcommand]]
+  name = ["addr", "show"]
+  mode = "sequence"
+  effect = "allow"
+  read_only = true
+  [[command.subcommand]]
+  name = ["addr", "list"]
+  mode = "sequence"
+  effect = "allow"
+  read_only = true
+  [[command.subcommand]]
+  name = ["route", "show"]
+  mode = "sequence"
+  effect = "allow"
+  read_only = true
+  [[command.subcommand]]
+  name = ["route", "list"]
+  mode = "sequence"
+  effect = "allow"
+  read_only = true
+  [[command.subcommand]]
+  name = ["route", "get"]
+  mode = "sequence"
+  effect = "allow"
+  read_only = true
+  [[command.subcommand]]
+  name = ["neigh", "show"]
+  mode = "sequence"
+  effect = "allow"
+  read_only = true
+  [[command.subcommand]]
+  name = ["neigh", "list"]
+  mode = "sequence"
+  effect = "allow"
+  read_only = true
+  [[command.subcommand]]
+  name = ["rule", "show"]
+  mode = "sequence"
+  effect = "allow"
+  read_only = true
+  [[command.subcommand]]
+  name = ["rule", "list"]
+  mode = "sequence"
+  effect = "allow"
+  read_only = true
+  [[command.subcommand]]
+  name = ["netns", "list"]
+  mode = "sequence"
+  effect = "allow"
+  read_only = true
+  [[command.subcommand]]
+  name = ["netns", "identify"]
+  mode = "sequence"
+  effect = "allow"
+  read_only = true
+  [[command.subcommand]]
+  name = ["tunnel", "show"]
+  mode = "sequence"
+  effect = "allow"
+  read_only = true
+  [[command.subcommand]]
+  name = ["maddr", "show"]
+  mode = "sequence"
+  effect = "allow"
+  read_only = true
+  [[command.subcommand]]
+  name = ["mroute", "show"]
+  mode = "sequence"
+  effect = "allow"
+  read_only = true
+  [[command.subcommand]]
+  name = ["monitor"]
+  mode = "sequence"
+  effect = "allow"
+  read_only = true
+  # ── 写操作 → 显式 ask（审计可追溯到具体子命令）──
+  [[command.subcommand]]
+  name = ["link", "set"]
+  mode = "sequence"
+  effect = "ask"
+  [[command.subcommand]]
+  name = ["link", "add"]
+  mode = "sequence"
+  effect = "ask"
+  [[command.subcommand]]
+  name = ["link", "delete"]
+  mode = "sequence"
+  effect = "ask"
+  [[command.subcommand]]
+  name = ["addr", "add"]
+  mode = "sequence"
+  effect = "ask"
+  [[command.subcommand]]
+  name = ["addr", "delete"]
+  mode = "sequence"
+  effect = "ask"
+  [[command.subcommand]]
+  name = ["addr", "change"]
+  mode = "sequence"
+  effect = "ask"
+  [[command.subcommand]]
+  name = ["addr", "replace"]
+  mode = "sequence"
+  effect = "ask"
+  [[command.subcommand]]
+  name = ["addr", "flush"]
+  mode = "sequence"
+  effect = "ask"
+  [[command.subcommand]]
+  name = ["route", "add"]
+  mode = "sequence"
+  effect = "ask"
+  [[command.subcommand]]
+  name = ["route", "delete"]
+  mode = "sequence"
+  effect = "ask"
+  [[command.subcommand]]
+  name = ["route", "change"]
+  mode = "sequence"
+  effect = "ask"
+  [[command.subcommand]]
+  name = ["route", "replace"]
+  mode = "sequence"
+  effect = "ask"
+  [[command.subcommand]]
+  name = ["route", "flush"]
+  mode = "sequence"
+  effect = "ask"
+  [[command.subcommand]]
+  name = ["neigh", "add"]
+  mode = "sequence"
+  effect = "ask"
+  [[command.subcommand]]
+  name = ["neigh", "delete"]
+  mode = "sequence"
+  effect = "ask"
+  [[command.subcommand]]
+  name = ["neigh", "replace"]
+  mode = "sequence"
+  effect = "ask"
+  [[command.subcommand]]
+  name = ["neigh", "flush"]
+  mode = "sequence"
+  effect = "ask"
+  [[command.subcommand]]
+  name = ["netns", "add"]
+  mode = "sequence"
+  effect = "ask"
+  [[command.subcommand]]
+  name = ["netns", "delete"]
+  mode = "sequence"
+  effect = "ask"
+  [[command.subcommand]]
+  name = ["netns", "exec"]
+  mode = "sequence"
+  effect = "ask"
+  [[command.subcommand]]
+  name = ["netns", "set"]
+  mode = "sequence"
+  effect = "ask"
+  [[command.subcommand]]
+  name = ["rule", "add"]
+  mode = "sequence"
+  effect = "ask"
+  [[command.subcommand]]
+  name = ["rule", "delete"]
+  mode = "sequence"
+  effect = "ask"
+  [[command.subcommand]]
+  name = ["tunnel", "add"]
+  mode = "sequence"
+  effect = "ask"
+  [[command.subcommand]]
+  name = ["tunnel", "del"]
+  mode = "sequence"
+  effect = "ask"
+  [[command.subcommand]]
+  name = ["tunnel", "change"]
+  mode = "sequence"
   effect = "ask"
 
 [[command]]

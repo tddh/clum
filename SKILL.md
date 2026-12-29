@@ -686,7 +686,8 @@ clum 在执行命令前按规则裁决。默认 `permissive`：未命中显式 d
 - **重复审批缓存**（`approval.cache_ttl_secs`，默认 0 禁用）：用户 accept 后，有效期内**同一主体同一精确命令**免弹窗直接放行（审计 `approval=cached`）。粒度是精确指纹，不是命令模式——批准 `systemctl restart nginx` 只免这条，换服务/换主体仍弹窗。Agent 看到 cached 放行属正常，不必再请求确认。
 - 破坏性清单（rm 关键路径、dd 块设备、mkfs/分区、关机、清防火墙、杀 init、解释器/xargs 包装）由 `config/command-rules.toml` 维护。它是**防误操作的护栏，不是安全边界**：`bash -c "$X"`、变量拼接、脚本文件仍可能绕过。
 - 只读命令直接执行；复合命令取最严：`ls && rm -rf /` 整体按 `rm` 处理。
-- **危险结构按 AST 语义判定**（tree-sitter-bash）：文件重定向（`> file`）、命令替换（`$()`/反引号）、heredoc 记危险结构；**fd 复制/关闭（`2>&1`/`>&2`/`2>&-`）与 here-string（`<<<`）不写盘，不算危险**——只读查询带 `2>&1` 不会被升 ask。引号内的 `>` 是字面字符，不触发。
+- **危险结构按 AST 语义判定**（tree-sitter-bash）：文件重定向（`> file`）、命令替换（`$()`/反引号）、heredoc 记危险结构；**fd 复制/关闭（`2>&1`/`>&2`/`2>&-`）、here-string（`<<<`）、写安全目标（`> /dev/null`、`2>/dev/null`、`> /dev/stdout`/`stderr`）不写真实文件，不算危险**——只读查询带这些写法不会被升 ask。动态目标（`> $VAR`）仍算。引号内的 `>` 是字面字符，不触发。
+- **子命令按位置词匹配**：选项插在子命令前不影响归类（`ip -d link show`、`kubectl --kubeconfig=x get pods` 正确命中只读白名单）；带值选项由 KB `value_flags` 声明跳过，未声明者匹配落空走默认裁决（fail-closed）。
 - `send_keys` 的参数会在裁决**之前**统一解码（`\x0a`/`\x0d` → 换行）；CR 按 Enter 切段，其余 C0 控制字符（Ctrl-U/Ctrl-W/ESC）记危险结构。
 - ⚠️ **不要用 Bash 调 `clum-cli` 执行命令**：`term`/`forward` 等 CLI 中继通道不经过命令规则引擎。命令类远端操作必须走 MCP 工具。**例外**：客户端本地文件 ↔ 远程传输只有 `clum-cli push/pull` 一条路（该通道不执行 shell 命令），见上文文件操作决策树。
 

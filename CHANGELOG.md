@@ -3,12 +3,16 @@
 ## [Unreleased]
 
 ### Fixed
+- **安全重定向目标误伤**：`> /dev/null`、`2>/dev/null`、`> /dev/stdout`/`stderr`（含 `/dev/fd/1`/`2`、引号包裹）写黑洞/标准流，无真实文件副作用，此前被 AST 按「命名文件」一律标 Redirection 强制升 ask，日常只读命令（`kubectl get ... 2>/dev/null`）被误拦。现静态字面量安全目标豁免；动态目标（`> $VAR`/`> $(...)`/通配/拼接）与形似目标（`/dev/nullx`）仍标，fail-closed。新增静态/动态目标矩阵测试。
+- **选项插在子命令前导致白名单失效**：KB 子命令匹配按 args 原始前缀，`ip -d link show`、`kubectl --kubeconfig=x get pods` 因选项在前匹配落空 → 落默认 ask。现按**位置词**匹配（跳过 `-` 开头的选项 token，`--` 之后全是操作数）；**带值选项是程序知识**，由条目新增 `value_flags` 字段声明（ip 的 `-netns`/`-n`、kubectl 的 `--kubeconfig`/`--context`/`--namespace` 等），声明者跳「选项+值」，未声明者其值留在位置词 → 匹配落空 → 默认 effect（fail-closed 不误放）。KB 子命令名声明过的 token（`--help`）不跳过；`dangerous_flags` 仍扫全部原始 args 不受影响。参考社区 pi-permissions「形状是机制、带值选项是作者声明」与 applygate allow_tree 的同款设计。新增选项跳过/未声明 fail-closed/`--` 边界测试。
+
 - **grant upsert 顺序敏感导致重复 grant**：`role grant` 的 upsert 匹配键含 `actions_json`，而它按传入顺序序列化——同一组 capability 换个顺序就匹配不上旧 grant，插入重复条目。后果：prod 写类 grant 因顺序不同产生两条，旧的带 `require_approval` 无法被新 grant 覆盖（多 grant 取并集，任一为 true 即审批），表现为「改了 grant 却仍要审批」。现 upsert 按 role+resource+selector 取候选，在 Rust 侧按**规范化集合**（排序去重）比较 actions，与顺序无关命中同一条并更新；UPDATE 同时把 actions_json 收敛为规范化形式，逐步消除历史顺序差异。新增顺序无关 upsert 测试。
 - **无删 grant 的正规入口**：grant 能增能改却不能删，产生重复/废弃 grant 后只能直接写库（违背「策略写走 CLI」）。新增 `clum-mcp role revoke-grant --id <grant-id>`，按 id 删除（builtin 拒绝），写审计链 + bump revision 热加载。新增 revoke_grant 测试（删除生效/再删返回 false/builtin 拒绝）。
 
 ## [0.20.0] - 2026-12-28
 
 ### Added
+- **KB 补 `ip` 命令读写分类**：默认 ask；只读查询（`link/addr/route/neigh/rule show|list`、`route get`、`netns list|identify`、`tunnel/maddr/mroute show`、`monitor`）allow + read_only；改网络配置的子命令（`link set/add/delete`、`addr add/del/change/flush`、`route add/del/replace/flush`、`neigh add/del/replace`、`netns add/del/exec/set`、`rule add/del`、`tunnel add/del/change`）显式 ask（审计可追溯到具体子命令）。带值选项 `-netns`/`-n`/`-rcvbuf` 等已声明。新增 ip 读写守卫测试。KB 总数 1,607 → 1,608，README 同步。
 - **审批弹窗发起人显示可读名**：此前弹窗「发起人」显示原始 principal——OAuth 主体是随机 `sub`（如 `ZcmBPj1F…`），人看不出是谁。现新增 `PolicyStore::display_label`（单行轻量查询），有显示名时弹窗展示「显示名 (sub)」（如 `admin@localhost (ZcmBPj1F…)`），无则原样。**授权/指纹/验签仍用原始 principal**——显示名只影响给人看的文本，用显示名重试会被拒（有测试守住）。`ApprovalGate::request` 重构为 `request_with_initiator(ApprovalPrompt)`，state 绑定与展示文本分离。
 - **重复审批缓存（`approval.cache_ttl_secs`）**：用户 accept 一条命令后，有效期内**同一主体、同一精确命令指纹**的调用免弹窗直接放行，解决「同命令反复确认」。默认 0（禁用，保持一次性审批）；上限 86400s；内存缓存重启清空。粒度是精确指纹（tool+命令原文+env/cwd/shell/kill），**不是命令模式**——批准 `systemctl restart nginx` 只免这条，`restart mysql`/换主体仍弹窗，避免「批准一个等于批准一类」的误授权。缓存键含 principal（跨主体不共享）；只缓存 accept，decline/deny 不进缓存；缓存命中写审计 `approval=cached` 入哈希链保持可追溯。是叠加层，不改一次性 nonce 语义。新增 8 个测试（禁用即一次性/命中/不同指纹未命中/跨主体/过期/accept 入缓存/decline 不入缓存/工具层缓存命中免弹窗）。
 - **AST 危险结构检测（A5）**：引入 `tree-sitter-bash 0.25` + `tree-sitter 0.25`，重定向/heredoc 的 hazard 判定从手写词法扫描升级为 AST 语义判定（`normalize.rs::ast_redirect_markers`）。**fd 复制/关闭**（`2>&1`/`>&2`/`<&0`/`2>&-`）与 **here-string**（`<<<`）不再误标 Redirection——只读查询带 `2>&1` 不再被强制升 ask；**文件重定向**（`> file`/`>> file`/`&> file`/`< file`）仍标，引号内的 `>` 是 string 内容天然免疫；未闭合 heredoc 解析为 ERROR 仍 fail-closed 标 Heredoc。切段/包装器剥离/控制字符/引号保护逻辑不变，仅 hazard 判定精度升级。新增 3 个 AST 专项测试（重定向分类、引号/路径绕过归一、未闭合 heredoc），66 个 KB 测试全过。参考社区 telos_agent/OpenHands 的 AST 方案。
