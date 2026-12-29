@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Fixed
+- **显式 allow 规则被危险结构升格盖回 ask**：hazard 升格发生在规则匹配之后，即使命中 `action=allow` 的命令规则，命令带 `$(...)`/写文件重定向仍被抬回 ask——按主机组的兜底 allow（如「非 prod 默认放行不弹窗」）被命令结构层否决，主机级放行意图失效。现 `evaluate.rs` 对显式 allow 规则豁免 hazard 升格（`explicit_allow`）：管理员明确放行优先于结构启发式。`deny`/`ask` 规则与 KB 分类不受豁免，破坏性 deny 护栏（priority 更高）仍先拦。新增守护测试（兜底 allow 覆盖 KB-ask 命令/hazard 不盖回/deny 护栏仍拦/prod 与组未知不豁免）。
 - **安全重定向目标误伤**：`> /dev/null`、`2>/dev/null`、`> /dev/stdout`/`stderr`（含 `/dev/fd/1`/`2`、引号包裹）写黑洞/标准流，无真实文件副作用，此前被 AST 按「命名文件」一律标 Redirection 强制升 ask，日常只读命令（`kubectl get ... 2>/dev/null`）被误拦。现静态字面量安全目标豁免；动态目标（`> $VAR`/`> $(...)`/通配/拼接）与形似目标（`/dev/nullx`）仍标，fail-closed。新增静态/动态目标矩阵测试。
 - **选项插在子命令前导致白名单失效**：KB 子命令匹配按 args 原始前缀，`ip -d link show`、`kubectl --kubeconfig=x get pods` 因选项在前匹配落空 → 落默认 ask。现按**位置词**匹配（跳过 `-` 开头的选项 token，`--` 之后全是操作数）；**带值选项是程序知识**，由条目新增 `value_flags` 字段声明（ip 的 `-netns`/`-n`、kubectl 的 `--kubeconfig`/`--context`/`--namespace` 等），声明者跳「选项+值」，未声明者其值留在位置词 → 匹配落空 → 默认 effect（fail-closed 不误放）。KB 子命令名声明过的 token（`--help`）不跳过；`dangerous_flags` 仍扫全部原始 args 不受影响。参考社区 pi-permissions「形状是机制、带值选项是作者声明」与 applygate allow_tree 的同款设计。新增选项跳过/未声明 fail-closed/`--` 边界测试。
 

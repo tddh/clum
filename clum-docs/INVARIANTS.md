@@ -146,6 +146,7 @@
 10. **审批决定权在用户，不在 Agent（A1）**：Agent 不得替用户 Submit、不得伪造/复用重试凭证、被拒后不得绕过。安全边界仍是「agent key 的 capability 范围 + server 主机隔离 + agent 不以 root 运行」，审批是叠加的风险确认层。
 11. **危险结构按 AST 语义判定（A5）**：重定向/heredoc 的 hazard 由 `tree-sitter-bash` AST 判定（`normalize.rs::ast_redirect_markers`），不是词法匹配。**fd 复制/关闭**（`2>&1`/`>&2`/`<&0`/`2>&-`，目标是 fd 编号或 `-`）与 **here-string**（`<<<`）不写盘，**不标** Redirection；**文件重定向**（`> file`/`>> file`/`&> file`/`< file`，目标是 word/string）标 Redirection；引号内的 `>` 是 `string` 内容，天然不标。命令替换（`$()`/反引号/进程替换）与控制字符仍由词法层标。**未闭合 heredoc 解析为 ERROR 仍 fail-closed 标 Heredoc**。切段/包装器剥离/引号保护逻辑不变，仅 hazard 判定精度升级。历史误伤：`role list 2>&1` 曾因 `2>&1` 被词法当 Redirection 强制升 ask。**安全目标豁免**：重定向目标是静态字面量 `/dev/null`、`/dev/stdout`、`/dev/stderr`、`/dev/fd/1`、`/dev/fd/2`（含引号包裹）不标 Redirection——写黑洞/标准流无真实文件副作用；动态目标（`> $VAR`/`> $(...)`/通配/拼接）与形似目标（`/dev/nullx`）仍标，fail-closed。
 12. **子命令按位置词匹配（选项跳过）**：KB 子命令匹配前先跳过选项 token（`-` 开头按形状识别，`--` 之后全是操作数），使 `ip -d link show`、`kubectl --kubeconfig=x get pods` 正确归类。**带值选项是程序知识**，由条目 `value_flags` 声明（如 ip 的 `-netns`、kubectl 的 `--kubeconfig`），声明者跳「选项+值」；未声明者其值留在位置词里 → 匹配落空 → 默认 effect（fail-closed，不误放）。KB 子命令名里声明过的 token（如 `--help`）不跳过。`dangerous_flags` 检查仍扫全部原始 args，不受跳过影响。
+13. **显式 allow 规则优先于结构启发式**：命中 `action=allow` 的命令规则是管理员的明确放行意图，**不被 hazard 升格盖回 ask**（`evaluate.rs` 的 `explicit_allow` 豁免）。否则按主机组的兜底 allow（如非 prod 默认放行）遇到 `$(...)`/写文件重定向仍会弹窗，主机级放行意图被命令结构层否决。`deny`/`ask` 规则与 KB 分类不受此豁免，hazard 仍可升格；破坏性 `deny` 护栏（priority 更高）始终先于 allow 命中，不被盖过。
 
 ## 15. 角色能力授权（P0）
 

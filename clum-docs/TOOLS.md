@@ -989,6 +989,8 @@ clum-mcp audit cleanup [--db <path>] [--older-than <days>] [--max-size <mb>]
 
 > **`require_approval` 升格**：`clum-mcp role grant … --require-approval` 命中的 grant 会把原本 `allow` 的调用升格为 `ask`；审批开启走弹窗，关闭时 permissive 放行、strict 拒绝。`deny` 不会被放宽。
 >
+> **显式 allow 规则优先于结构启发式**：命中 `action=allow` 的命令规则不被危险结构（`$()`/写文件重定向等）升格盖回 `ask`——管理员的明确放行意图优先。据此可用按主机组的兜底 allow 规则实现「某些主机组默认放行不弹窗」（破坏性 `deny` 护栏 priority 更高，仍先拦）。`deny`/`ask` 规则与 KB 分类不受此豁免。
+>
 > **`command:read`**：只读执行能力。只放行 `exec`/`batch_exec` 中被显式标记为只读且最终 `Allow` 的命令；未标记、未知、危险结构/flag、`sudo`/`doas` 一律拒绝。规则 `allow` 不能提升为只读。
 
 > **与 AI 客户端自身权限层的关系**：OpenCode v2 等客户端有自己的 `permissions` 配置（可 deny 掉 `clum_*` 工具）。那是**客户端侧、用户可改**的一层；本节的 deny 由 **MCP 服务端强制**，客户端配置无法放松它。两层是纵深防御关系，不互相替代。

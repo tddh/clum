@@ -79,6 +79,10 @@ pub fn evaluate(
     let privileged = has_privilege_elevation(input);
 
     for cmd in &outcome.commands {
+        // 显式 allow 规则是管理员的明确放行意图，优先于结构启发式：
+        // 命中后不被 hazard 升格盖回 ask（否则非 prod 兜底 allow 遇 `$(...)`
+        // 仍弹窗）。deny/ask 规则与 KB 分类不受此豁免，hazard 仍可升格。
+        let mut explicit_allow = false;
         let mut seg = if let Some(rule) = rules.match_rule(
             &ctx.tool,
             &cmd.program,
@@ -86,6 +90,7 @@ pub fn evaluate(
             ctx.caller_group.as_deref(),
             ctx.host_group.as_deref(),
         ) {
+            explicit_allow = rule.action == Effect::Allow;
             Decision {
                 effect: rule.action,
                 source: format!("rule:{}", rule.id),
@@ -109,8 +114,9 @@ pub fn evaluate(
             }
         };
 
-        // 危险结构升格：任何 hazard 至少 Ask
-        if !cmd.hazards.is_empty() {
+        // 危险结构升格：任何 hazard 至少 Ask。
+        // 例外：显式 allow 规则（管理员明确放行）不被盖回 ask。
+        if !cmd.hazards.is_empty() && !explicit_allow {
             let escalated = seg.effect.max(Effect::Ask);
             if escalated != seg.effect {
                 seg.reason = format!(
@@ -328,5 +334,101 @@ action = "deny"
             "source 应指向知识库条目，实际 {:?}",
             d.source
         );
+    }
+
+    /// 非 prod 兜底 allow：不限定 program 的 allow 规则覆盖 KB-ask 命令（find 等），
+    /// 且显式 allow 不被 hazard 升格盖回 ask；deny 护栏仍先拦。
+    #[test]
+    fn nonprod_catchall_allow_suppresses_kb_ask_and_hazard() {
+        let rules = RuleSet::from_toml_str(
+            r#"
+schema_version = 1
+[[rule]]
+id = "deny-rm-critical"
+priority = 10
+program = ["rm"]
+argv_regex = '^rm\s+(-[a-zA-Z]+\s+)*(/|/etc|/boot)(\s|$)'
+action = "deny"
+[[rule]]
+id = "nonprod-default-allow"
+priority = 40
+host_group = ["tddh"]
+action = "allow"
+"#,
+        )
+        .unwrap();
+        let mut tctx = ctx("exec");
+        tctx.host_group = Some("tddh".to_string());
+
+        // KB-ask 命令（find）被兜底 allow 放行
+        let d = evaluate(
+            &KnowledgeBase::builtin().unwrap(),
+            &rules,
+            "find /root -name x",
+            &tctx,
+        )
+        .unwrap();
+        assert_eq!(d.effect, Effect::Allow, "find 应被非 prod 兜底放行");
+        assert_eq!(d.source, "rule:nonprod-default-allow");
+
+        // 带命令替换 hazard 仍放行（显式 allow 不被升格盖回）
+        let d = evaluate(
+            &KnowledgeBase::builtin().unwrap(),
+            &rules,
+            "echo $(date)",
+            &tctx,
+        )
+        .unwrap();
+        assert_eq!(
+            d.effect,
+            Effect::Allow,
+            "显式 allow 不应被 hazard 升格盖回 ask"
+        );
+
+        // 带写文件重定向 hazard 仍放行
+        let d = evaluate(
+            &KnowledgeBase::builtin().unwrap(),
+            &rules,
+            "echo x > /tmp/f",
+            &tctx,
+        )
+        .unwrap();
+        assert_eq!(d.effect, Effect::Allow);
+
+        // deny 护栏仍先拦（priority 10 < 40）
+        let d = evaluate(
+            &KnowledgeBase::builtin().unwrap(),
+            &rules,
+            "rm -rf /etc",
+            &tctx,
+        )
+        .unwrap();
+        assert_eq!(
+            d.effect,
+            Effect::Deny,
+            "破坏性 deny 护栏不被兜底 allow 盖过"
+        );
+
+        // 非 trusted 组（prod）不匹配兜底 allow → find 仍 KB ask
+        let mut prod_ctx = ctx("exec");
+        prod_ctx.host_group = Some("prod".to_string());
+        let d = evaluate(
+            &KnowledgeBase::builtin().unwrap(),
+            &rules,
+            "find /root -name x",
+            &prod_ctx,
+        )
+        .unwrap();
+        assert_eq!(d.effect, Effect::Ask, "prod 不匹配兜底 allow，find 仍 ask");
+
+        // 主机组未知 → allow 跳过（fail-closed），find 仍 ask
+        let d = evaluate(
+            &KnowledgeBase::builtin().unwrap(),
+            &rules,
+            "find /root -name x",
+            &ctx("exec"),
+        )
+        .unwrap();
+        assert_eq!(d.effect, Effect::Ask, "组未知时兜底 allow 不生效");
     }
 }
